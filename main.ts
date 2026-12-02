@@ -6,6 +6,10 @@
 import { readFileSync, readdirSync, mkdirSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 
+// Round-4 experiment knobs (env-driven for A/B; final values get hardcoded).
+const KNOBS = {};
+const K = (name, dflt) => dflt;
+
 const U = 0, F = 1, E = 2;
 const COUNT_CAP = 1000000;
 
@@ -175,17 +179,27 @@ function solveLineCached(P, st, isRow, idx, grid) {
   if (isRow) { for (let x = 0; x < L; x++) cells[x] = grid[idx * P.W + x]; }
   else { for (let y = 0; y < L; y++) cells[y] = grid[y * P.W + idx]; }
   const view = cells.subarray(0, L);
-  const key = (isRow ? 'r' : 'c') + idx + ':' + Array.from(view).join('');
-  st.work++;
-  let r = st.cache.get(key);
-  if (!r) {
-    r = lineSolve(view, isRow ? P.rows[idx] : P.cols[idx], st.sc);
-    if (st.cache.size >= 40000) {
-      let drop = 10000;
-      for (const k of st.cache.keys()) { st.cache.delete(k); if (--drop <= 0) break; }
-    }
-    st.cache.set(key, r);
+  // 53-bit FNV hash key (verified against stored cells on hit)
+  let h1 = 2166136261 ^ (idx * 2 + (isRow ? 1 : 0)), h2 = 424673 ^ L;
+  for (let i = 0; i < L; i++) {
+    h1 = Math.imul(h1 ^ view[i], 16777619);
+    h2 = Math.imul(h2 ^ (view[i] + 0x9e3779b9), 2246822519);
   }
+  const key = (h1 >>> 0) * 4294967296 + (h2 >>> 0);
+  st.work++;
+  let ent = st.cache.get(key);
+  if (ent) {
+    let same = ent.view.length === L;
+    if (same) for (let i = 0; i < L; i++) if (ent.view[i] !== view[i]) { same = false; break; }
+    if (same) return ent.r;
+    ent = null;
+  }
+  const r = lineSolve(view, isRow ? P.rows[idx] : P.cols[idx], st.sc);
+  if (st.cache.size >= 8000) {
+    let drop = 2000;
+    for (const k of st.cache.keys()) { st.cache.delete(k); if (--drop <= 0) break; }
+  }
+  st.cache.set(key, { view: Int8Array.from(view), r });
   return r;
 }
 
@@ -360,7 +374,7 @@ const lit = (v, neg) => (v << 1) | (neg ? 1 : 0);
 class CNF {
   // Flat clause storage: data holds [size, lits...] records back to back.
   // (665k JS arrays cost ~100MB of heap; the flat form is ~12MB external.)
-  constructor() { this.nVars = 0; this.data = new Int32Array(1 << 20); this.len = 0; this.nClauses = 0; }
+  constructor() { this.nVars = 0; this.data = new Int32Array(1 << 20); this.len = 0; this.nClauses = 0; this.nBinary = 0; }
   newVar() { return this.nVars++; }
   // Append clause src[0..n0) (deduped, tautologies dropped). src is scratch.
   addFrom(src, n0) {
@@ -385,6 +399,7 @@ class CNF {
     this.data[this.len++] = n;
     for (let i = 0; i < n; i++) this.data[this.len++] = src[i];
     this.nClauses++;
+    if (n === 2) this.nBinary++;
   }
 }
 
@@ -569,53 +584,94 @@ function countPlacements(L, clue) {
 }
 
 // ---------- CDCL solver (MiniSat-style, Glucose restarts, probing, LA probing, vivify) ----------
+// ArrayBuffer free-list: solver instances cycle through attempts; reusing
+// buffers keeps allocator fragmentation (and peak RSS) down.
+const bufFree = [];
+let bufFreeBytes = 0;
+function allocTyped(Ctor, n) {
+  const bytes = n * Ctor.BYTES_PER_ELEMENT;
+  for (let i = 0; i < bufFree.length; i++) {
+    const b = bufFree[i];
+    if (b.byteLength >= bytes && b.byteLength < bytes * 2 + 4096) {
+      bufFree.splice(i, 1);
+      bufFreeBytes -= b.byteLength;
+      const v = new Ctor(b, 0, n);
+      v.fill(0);
+      return v;
+    }
+  }
+  return new Ctor(n);
+}
+function freeBuf(ta) {
+  if (!ta || !ta.buffer) return;
+  const b = ta.buffer;
+  if (bufFreeBytes + b.byteLength > 0 * 1048576) { try { b.transfer(0); } catch {} return; }
+  bufFree.push(b);
+  bufFreeBytes += b.byteLength;
+}
 class CDCL {
   constructor(cnf, opts = {}) {
     const n = cnf.nVars;
     this.nVars = n;
-    this.assigns = new Int8Array(n); // 0 undef, 1 var true, 2 var false
-    this.level = new Int32Array(n);
-    this.reason = new Int32Array(n).fill(-1);
-    this.phase = new Int8Array(n);
-    this.activity = new Float64Array(n);
-    this.seen = new Uint8Array(n);
-    this.trail = [];
+    this.assigns = allocTyped(Int8Array, n); // 0 undef, 1 var true, 2 var false
+    this.level = allocTyped(Int32Array, n);
+    this.reason = allocTyped(Int32Array, n).fill(-1);
+    this.phase = allocTyped(Int8Array, n);
+    this.activity = allocTyped(Float64Array, n);
+    this.seen = allocTyped(Uint8Array, n);
+    this.trail = allocTyped(Int32Array, n); this.trailLen = 0;
     this.trailLim = [];
     this.qhead = 0;
     this.ok = true;
     this.conflicts = 0; this.decisions = 0; this.propagations = 0;
+    this.maxTrail = 0; this.lvl0Max = 0;
     this.varInc = 1; this.claInc = 1;
-    this.varDecay = 0.95;
+    this.varDecay = opts.varDecay ?? 0.95;
     this.keepLbd = opts.keepLbd;
+    // CHB (conflict-history-based) branching, optional.
+    this.chb = !!opts.chb;
+    this.chbAlpha = 0.4;
+    this.chbScore = this.chb ? allocTyped(Float64Array, n) : null;
+    this.chbLast = this.chb ? allocTyped(Int32Array, n) : null;
     this.cellVarsArr = opts.cellVars ? Array.from(opts.cellVars) : null;
     this.cellVarSet = opts.cellVars ? new Set(opts.cellVars) : null;
     this.probeRank = null;
     if (opts.probeOrder && opts.cellVars) {
-      this.probeRank = new Int32Array(n);
+      this.probeRank = allocTyped(Int32Array, n);
       opts.probeOrder.forEach((v, i) => { this.probeRank[v] = i; });
     }
     if (opts.initPhase) for (let v = 0; v < n; v++) this.phase[v] = opts.initPhase[v];
     // clause pool: [size, learnt?, lbd, activityBits, lits...]
     // Pre-sized to the CNF plus learnt headroom (no doubling copies).
-    this.pool = new Int32Array(cnf.len + 3 * cnf.nClauses + (1 << 20));
+    this.pool = allocTyped(Int32Array, cnf.len + 3 * cnf.nClauses - 6 * (cnf.nBinary || 0) + (1 << 17));
     this.poolF = new Float32Array(this.pool.buffer);
     this.poolLen = 0;
     this.learnts = [];
     // Watch / implication lists live in two flat arenas (per-lit segment
     // offset/len/cap). One Int32Array per literal cost ~460k JS objects.
-    this.wArena = new Int32Array(1 << 16); this.wArenaLen = 0;
-    this.wOff = new Int32Array(2 * n).fill(-1);
-    this.wLen = new Int32Array(2 * n);
-    this.wCap = new Int32Array(2 * n);
-    this.iArena = new Int32Array(1 << 16); this.iArenaLen = 0;
-    this.iOff = new Int32Array(2 * n).fill(-1);
-    this.iLen = new Int32Array(2 * n);
-    this.iCap = new Int32Array(2 * n);
+    this.wArena = allocTyped(Int32Array, Math.max(1 << 16, Math.floor(3.6 * Math.max(1, cnf.nClauses - (cnf.nBinary || 0))))); this.wArenaLen = 0;
+    this.wOff = allocTyped(Int32Array, 2 * n).fill(-1);
+    this.wLen = allocTyped(Int32Array, 2 * n);
+    this.wCap = allocTyped(Int32Array, 2 * n);
+    this.iArena = allocTyped(Int32Array, Math.max(1 << 16, Math.floor(3.6 * Math.max(1, cnf.nBinary || 0)))); this.iArenaLen = 0;
+    this.iOff = allocTyped(Int32Array, 2 * n).fill(-1);
+    this.iLen = allocTyped(Int32Array, 2 * n);
+    this.iCap = allocTyped(Int32Array, 2 * n);
     // VSIDS heap
-    this.heap = new Int32Array(n);
-    this.heapPos = new Int32Array(n);
+    this.heap = allocTyped(Int32Array, n);
+    this.heapPos = allocTyped(Int32Array, n);
     for (let v = 0; v < n; v++) { this.heap[v] = v; this.heapPos[v] = v; }
     this.heapSize = n;
+    if (this.chb && this.probeRank) {
+      const nc = Math.max(1, this.cellVarsArr.length);
+      for (const v of this.cellVarsArr) this.chbScore[v] = 1e-3 * (1 - this.probeRank[v] / nc);
+      for (let i = (n >> 1) - 1; i >= 0; i--) this.heapDown(i);
+    }
+    if (opts.actSeed && this.probeRank) {
+      const nc = Math.max(1, this.cellVarsArr.length);
+      for (const v of this.cellVarsArr) this.activity[v] = opts.actSeed * (1 - this.probeRank[v] / nc);
+      for (let i = (n >> 1) - 1; i >= 0; i--) this.heapDown(i);
+    }
     for (let p = 0; p < cnf.len;) {
       const sz = cnf.data[p];
       if (sz === 1) { if (!this.enqueue(cnf.data[p + 1])) this.ok = false; }
@@ -623,10 +679,10 @@ class CDCL {
       p += 1 + sz;
     }
     if (this.ok) { const c = this.propagate(); if (c !== -1) this.ok = false; }
-    this.lastProbe = new Int32Array(n).fill(-1000000000);
+    this.lastProbe = allocTyped(Int32Array, n).fill(-1000000000);
     this.searchStarted = false;
     // Probe implication marks (epoch per literal) + reusable lit lists.
-    this.pmMark = new Int32Array(2 * n);
+    this.pmMark = allocTyped(Int32Array, 2 * n);
     this.pmEpoch = 0;
     this.pmListA = [];
     this.pmListB = [];
@@ -634,19 +690,20 @@ class CDCL {
   // Release backing stores promptly (attempts allocate ~60MB external each;
   // detached buffers return memory without waiting for GC).
   dispose() {
-    const kill = (ta) => { try { if (ta && ta.buffer && ta.buffer.transfer) ta.buffer.transfer(0); } catch {} };
-    kill(this.pool); kill(this.wArena); kill(this.iArena);
-    kill(this.wOff); kill(this.wLen); kill(this.wCap);
-    kill(this.iOff); kill(this.iLen); kill(this.iCap);
-    kill(this.level); kill(this.reason); kill(this.heap); kill(this.heapPos);
-    kill(this.activity); kill(this.assigns); kill(this.phase); kill(this.seen);
-    kill(this.pmMark); kill(this.lastProbe); kill(this.probeRank);
-    this.learnts = []; this.trail = []; this.trailLim = [];
+    freeBuf(this.pool); freeBuf(this.wArena); freeBuf(this.iArena);
+    freeBuf(this.wOff); freeBuf(this.wLen); freeBuf(this.wCap);
+    freeBuf(this.iOff); freeBuf(this.iLen); freeBuf(this.iCap);
+    freeBuf(this.level); freeBuf(this.reason); freeBuf(this.heap); freeBuf(this.heapPos);
+    freeBuf(this.activity); freeBuf(this.assigns); freeBuf(this.phase); freeBuf(this.seen);
+    freeBuf(this.chbScore); freeBuf(this.chbLast); freeBuf(this.targetPhase);
+    freeBuf(this.pmMark); freeBuf(this.lastProbe); freeBuf(this.probeRank); freeBuf(this.trail);
+    this.learnts = []; this.trailLim = [];
   }
   poolPush(x) {
     if (this.poolLen >= this.pool.length) {
-      const np = new Int32Array(this.pool.length * 2);
+      const np = allocTyped(Int32Array, this.pool.length + (this.pool.length >> 3) + 1024);
       np.set(this.pool);
+      freeBuf(this.pool);
       this.pool = np;
       this.poolF = new Float32Array(np.buffer);
     }
@@ -664,18 +721,19 @@ class CDCL {
     this.assigns[v] = (p & 1) === 1 ? 2 : 1;
     this.level[v] = this.trailLim.length;
     this.reason[v] = reasonOff;
-    this.trail.push(p);
+    this.trail[this.trailLen++] = (p);
     return true;
   }
   wPush(l, off, blocker) {
     const len = this.wLen[l];
     if (len + 2 > this.wCap[l]) {
-      const ncap = Math.max(len + 2, this.wCap[l] + (this.wCap[l] >> 1), 4);
+      const ncap = Math.max(len + 2, this.wCap[l] + (this.wCap[l] >> 2), 4);
       if (this.wArenaLen + ncap > this.wArena.length) {
         let cap = this.wArena.length;
         while (cap < this.wArenaLen + ncap) cap += cap >> 1;
-        const na = new Int32Array(cap);
+        const na = allocTyped(Int32Array, cap);
         na.set(this.wArena);
+        freeBuf(this.wArena);
         this.wArena = na;
       }
       const noff = this.wArenaLen;
@@ -692,12 +750,13 @@ class CDCL {
   iPush(l, q, off) {
     const len = this.iLen[l];
     if (len + 2 > this.iCap[l]) {
-      const ncap = Math.max(len + 2, this.iCap[l] + (this.iCap[l] >> 1), 4);
+      const ncap = Math.max(len + 2, this.iCap[l] + (this.iCap[l] >> 2), 4);
       if (this.iArenaLen + ncap > this.iArena.length) {
         let cap = this.iArena.length;
         while (cap < this.iArenaLen + ncap) cap += cap >> 1;
-        const na = new Int32Array(cap);
+        const na = allocTyped(Int32Array, cap);
         na.set(this.iArena);
+        freeBuf(this.iArena);
         this.iArena = na;
       }
       const noff = this.iArenaLen;
@@ -733,6 +792,14 @@ class CDCL {
     return this.registerClause(off, lits.length, learnt);
   }
   addClauseFlat(data, start, size, learnt) {
+    if (size === 2 && !learnt) {
+      // CNF binary clauses live only in the implication arena; the reason
+      // code -(2*other + (otherIsL0?0:1) + 2) preserves lit order.
+      const l0 = data[start], l1 = data[start + 1];
+      this.iPush(l0 ^ 1, l1, -(2 * l0 + 2));
+      this.iPush(l1 ^ 1, l0, -(2 * l1 + 3));
+      return -1;
+    }
     const off = this.poolLen;
     this.poolPush(size);
     this.poolPush(learnt ? 1 : 0);
@@ -745,31 +812,35 @@ class CDCL {
     const pool = this.pool;
     const assigns = this.assigns;
     const level = this.level, reason = this.reason, trail = this.trail;
+    const iOff = this.iOff, iLen = this.iLen, wOff = this.wOff, wLenA = this.wLen;
     const curLevel = this.trailLim.length;
-    while (this.qhead < trail.length) {
-      const p = trail[this.qhead++];
-      this.propagations++;
-      const iBase = this.iOff[p], imLen = this.iLen[p], iA = this.iArena;
+    let props = this.propagations;
+    let qhead = this.qhead, tLen = this.trailLen;
+    while (qhead < tLen) {
+      const p = trail[qhead++];
+      props++;
+      const iBase = iOff[p], imLen = iLen[p], iA = this.iArena;
       for (let i = 0; i < imLen; i += 2) {
         const q = iA[iBase + i];
-        const a = assigns[q >> 1];
+        const qv = q >> 1;
+        const a = assigns[qv];
         if (a === 0) {
-          assigns[q >> 1] = (q & 1) === 1 ? 2 : 1;
-          level[q >> 1] = curLevel;
-          reason[q >> 1] = iA[iBase + i + 1];
-          trail.push(q);
+          assigns[qv] = (q & 1) === 1 ? 2 : 1;
+          level[qv] = curLevel;
+          reason[qv] = iA[iBase + i + 1];
+          trail[tLen++] = q;
         } else if (a !== ((q & 1) + 1)) {
-          this.qhead = trail.length; return iA[iBase + i + 1];
+          this.qhead = tLen; this.trailLen = tLen; this.propagations = props; this._conflQ = q; return iA[iBase + i + 1];
         }
       }
-      const wBase = this.wOff[p];
+      const wBase = wOff[p];
       let arena = this.wArena;
-      let wsLen = this.wLen[p];
+      let wsLen = wLenA[p];
       let i = 0, j = 0;
       while (i < wsLen) {
         const blocker = arena[wBase + i + 1];
         const ba = assigns[blocker >> 1];
-        if (ba === ((blocker & 1) + 1)) { arena[wBase + j] = arena[wBase + i]; arena[wBase + j + 1] = blocker; i += 2; j += 2; continue; }
+        if (ba === ((blocker & 1) + 1)) { if (j < i) { arena[wBase + j] = arena[wBase + i]; arena[wBase + j + 1] = blocker; } i += 2; j += 2; continue; }
         const off = arena[wBase + i];
         const size = pool[off];
         const base = off + 4;
@@ -777,7 +848,7 @@ class CDCL {
         const first = pool[base];
         const fa = assigns[first >> 1];
         if (fa === ((first & 1) + 1)) {
-          arena[wBase + j] = off; arena[wBase + j + 1] = first; i += 2; j += 2; continue;
+          if (j < i) { arena[wBase + j] = off; } arena[wBase + j + 1] = first; i += 2; j += 2; continue;
         }
         let found = false;
         for (let k = 2; k < size; k++) {
@@ -785,59 +856,105 @@ class CDCL {
           const ka = assigns[lk >> 1];
           if (ka === 0 || ka === ((lk & 1) + 1)) {
             pool[base + 1] = lk; pool[base + k] = p ^ 1;
-            this.wPush(lk ^ 1, off, first);
-            arena = this.wArena;
+            const lk1 = lk ^ 1, wl = this.wLen[lk1];
+            if (wl + 2 <= this.wCap[lk1]) {
+              const wb = this.wOff[lk1] + wl;
+              arena[wb] = off; arena[wb + 1] = first;
+              this.wLen[lk1] = wl + 2;
+            } else {
+              this.wPush(lk1, off, first);
+              arena = this.wArena;
+            }
             found = true; break;
           }
         }
         if (found) { i += 2; continue; }
-        arena[wBase + j] = off; arena[wBase + j + 1] = blocker; i += 2; j += 2;
+        if (j < i) { arena[wBase + j] = off; arena[wBase + j + 1] = blocker; } i += 2; j += 2;
         if (fa !== 0) {
-          while (i < wsLen) { arena[wBase + j] = arena[wBase + i]; arena[wBase + j + 1] = arena[wBase + i + 1]; i += 2; j += 2; }
-          this.wLen[p] = j;
-          this.qhead = trail.length;
+          if (j < i) while (i < wsLen) { arena[wBase + j] = arena[wBase + i]; arena[wBase + j + 1] = arena[wBase + i + 1]; i += 2; j += 2; }
+          else { j = wsLen; i = wsLen; }
+          wLenA[p] = j;
+          this.qhead = tLen; this.trailLen = tLen;
+          this.propagations = props;
           return off;
         }
         assigns[first >> 1] = (first & 1) === 1 ? 2 : 1;
         level[first >> 1] = curLevel;
         reason[first >> 1] = off;
-        trail.push(first);
+        trail[tLen++] = first;
       }
-      this.wLen[p] = j;
+      wLenA[p] = j;
     }
+    this.qhead = qhead; this.trailLen = tLen;
+    this.propagations = props;
     return -1;
   }
   bumpVar(v) {
+    if (this.cellOnly && this.cellVarSet && !this.cellVarSet.has(v)) return;
     this.activity[v] += this.varInc;
     if (this.activity[v] > 1e100) {
       for (let i = 0; i < this.nVars; i++) this.activity[i] *= 1e-100;
       this.varInc *= 1e-100;
     }
-    this.heapUp(v);
+    if (!this.chb && !this._deferHeap) this.heapUp(v);
   }
+  scoreOf(v) { return this.chb ? this.chbScore[v] : this.activity[v]; }
   heapLess(a, b) { // true if a should be above b
-    const aa = this.activity[a], ab = this.activity[b];
+    const aa = this.scoreOf(a), ab = this.scoreOf(b);
     return aa > ab || (aa === ab && a < b);
+  }
+  heapFix(v) {
+    const i = this.heapPos[v];
+    if (i < 0 || i >= this.heapSize) return;
+    this.heapUp(v);
+    this.heapDown(this.heapPos[v]);
   }
   heapUp(v) {
     let i = this.heapPos[v];
     if (i < 0 || i >= this.heapSize) return;
+    const heap = this.heap, heapPos = this.heapPos;
+    if (!this.chb) {
+      const act = this.activity;
+      while (i > 0) {
+        const par = (i - 1) >> 1;
+        const a = heap[i], b = heap[par];
+        if (!(act[a] > act[b] || (act[a] === act[b] && a < b))) break;
+        heap[i] = b; heap[par] = a;
+        heapPos[a] = par; heapPos[b] = i;
+        i = par;
+      }
+      return;
+    }
     while (i > 0) {
       const par = (i - 1) >> 1;
-      if (!this.heapLess(this.heap[i], this.heap[par])) break;
-      const t = this.heap[i]; this.heap[i] = this.heap[par]; this.heap[par] = t;
-      this.heapPos[this.heap[i]] = i; this.heapPos[this.heap[par]] = par;
+      if (!this.heapLess(heap[i], heap[par])) break;
+      const t = heap[i]; heap[i] = heap[par]; heap[par] = t;
+      heapPos[heap[i]] = i; heapPos[heap[par]] = par;
       i = par;
     }
   }
   heapDown(i) {
+    const heap = this.heap, heapPos = this.heapPos, hs = this.heapSize;
+    if (!this.chb) {
+      const act = this.activity;
+      for (;;) {
+        let l = 2 * i + 1, r = l + 1, best = i;
+        if (l < hs) { const a = heap[l], b = heap[best]; if (act[a] > act[b] || (act[a] === act[b] && a < b)) best = l; }
+        if (r < hs) { const a = heap[r], b = heap[best]; if (act[a] > act[b] || (act[a] === act[b] && a < b)) best = r; }
+        if (best === i) break;
+        const t = heap[i]; heap[i] = heap[best]; heap[best] = t;
+        heapPos[heap[i]] = i; heapPos[heap[best]] = best;
+        i = best;
+      }
+      return;
+    }
     for (;;) {
       let l = 2 * i + 1, r = l + 1, best = i;
-      if (l < this.heapSize && this.heapLess(this.heap[l], this.heap[best])) best = l;
-      if (r < this.heapSize && this.heapLess(this.heap[r], this.heap[best])) best = r;
+      if (l < hs && this.heapLess(heap[l], heap[best])) best = l;
+      if (r < hs && this.heapLess(heap[r], heap[best])) best = r;
       if (best === i) break;
-      const t = this.heap[i]; this.heap[i] = this.heap[best]; this.heap[best] = t;
-      this.heapPos[this.heap[i]] = i; this.heapPos[this.heap[best]] = best;
+      const t = heap[i]; heap[i] = heap[best]; heap[best] = t;
+      heapPos[heap[i]] = i; heapPos[heap[best]] = best;
       i = best;
     }
   }
@@ -847,29 +964,70 @@ class CDCL {
     this.heap[i] = v; this.heapPos[v] = i;
     this.heapUp(v);
   }
+  heapRebuild() {
+    const n = this.nVars, heap = this.heap, heapPos = this.heapPos;
+    for (let v = 0; v < n; v++) { heap[v] = v; heapPos[v] = v; }
+    this.heapSize = n;
+    for (let i = (n >> 1) - 1; i >= 0; i--) this.heapDown(i);
+  }
   pickVar() {
+    const heap = this.heap, heapPos = this.heapPos, act = this.activity, assigns = this.assigns;
     while (this.heapSize > 0) {
-      const v = this.heap[0];
+      const v = heap[0];
       this.heapSize--;
-      if (this.heapSize > 0) { this.heap[0] = this.heap[this.heapSize]; this.heapPos[this.heap[0]] = 0; this.heapDown(0); }
-      this.heapPos[v] = -1;
-      if (this.assigns[v] === UNDEF) return v;
+      if (this.heapSize > 0) {
+        heap[0] = heap[this.heapSize]; heapPos[heap[0]] = 0;
+        // inline heapDown(0) fast path
+        if (!this.chb) {
+          const hs = this.heapSize;
+          let i = 0;
+          for (;;) {
+            let l = 2 * i + 1, r = l + 1, best = i;
+            if (l < hs) { const a = heap[l], b = heap[best]; if (act[a] > act[b] || (act[a] === act[b] && a < b)) best = l; }
+            if (r < hs) { const a = heap[r], b = heap[best]; if (act[a] > act[b] || (act[a] === act[b] && a < b)) best = r; }
+            if (best === i) break;
+            const t = heap[i]; heap[i] = heap[best]; heap[best] = t;
+            heapPos[heap[i]] = i; heapPos[heap[best]] = best;
+            i = best;
+          }
+        } else this.heapDown(0);
+      }
+      heapPos[v] = -1;
+      if (assigns[v] === UNDEF) return v;
     }
     return -1;
   }
   cancelUntil(level) {
     if (this.trailLim.length <= level) return;
     const target = this.trailLim[level];
-    for (let i = this.trail.length - 1; i >= target; i--) {
-      const v = this.trail[i] >> 1;
-      this.phase[v] = this.assigns[v] === TRUE ? 1 : 0;
-      this.assigns[v] = UNDEF;
-      this.reason[v] = -1;
-      this.heapInsert(v);
+    const trail = this.trail, assigns = this.assigns, phase = this.phase, reason = this.reason;
+    const heap = this.heap, heapPos = this.heapPos, act = this.activity;
+    const defer = this._deferHeap;
+    for (let i = this.trailLen - 1; i >= target; i--) {
+      const v = trail[i] >> 1;
+      phase[v] = assigns[v] === TRUE ? 1 : 0;
+      assigns[v] = UNDEF;
+      reason[v] = -1;
+      if (defer) continue;
+      // inline heapInsert + heapUp (hot path); heapPos<0 iff not in heap
+      if (heapPos[v] < 0) {
+        let hi = this.heapSize++;
+        heap[hi] = v; heapPos[v] = hi;
+        if (!this.chb) {
+          while (hi > 0) {
+            const par = (hi - 1) >> 1;
+            const a = heap[hi], b = heap[par];
+            if (!(act[a] > act[b] || (act[a] === act[b] && a < b))) break;
+            heap[hi] = b; heap[par] = a;
+            heapPos[a] = par; heapPos[b] = hi;
+            hi = par;
+          }
+        } else this.heapUp(v);
+      }
     }
-    this.trail.length = target;
+    this.trailLen = target;
     this.trailLim.length = level;
-    this.qhead = this.trail.length;
+    this.qhead = target;
   }
   analyze(conflOff) {
     // Scratch buffers reused across conflicts (callers consume `learnt`
@@ -878,33 +1036,78 @@ class CDCL {
     learnt.length = 1;
     learnt[0] = 0;
     const seen = this.seen;
+    const pool = this.pool, levelA = this.level, trail = this.trail, reasonA = this.reason;
+    const curLvl = this.trailLim.length;
+    const bumpAll = !this.bumpLearntOnly;
+    const actA = this.activity, heapA = this.heap, heapPosA = this.heapPos;
+    let varInc = this.varInc;
+    const bumpFast = bumpAll && !this.cellOnly && !this.chb && !this._deferHeap;
     let pathC = 0;
     let p = -1;
-    let idx = this.trail.length - 1;
+    let idx = this.trailLen - 1;
     let off = conflOff;
     do {
-      if (this.pool[off + 1]) this.bumpClause(off);
-      const size = this.pool[off], base = off + 4;
+      let size, base = -1, bl0 = 0, bl1 = 0;
+      if (off < 0) {
+        const code = -off - 2;
+        const other = code >> 1;
+        const q2 = p === -1 ? this._conflQ : p;
+        if ((code & 1) === 0) { bl0 = other; bl1 = q2; } else { bl0 = q2; bl1 = other; }
+        size = 2;
+      } else {
+        if (pool[off + 1]) this.bumpClause(off);
+        size = pool[off]; base = off + 4;
+      }
       for (let k = 0; k < size; k++) {
-        const q = this.pool[base + k];
+        const q = base >= 0 ? pool[base + k] : (k === 0 ? bl0 : bl1);
         const v = q >> 1;
         if (p !== -1 && v === (p >> 1)) continue;
-        if (!seen[v] && this.level[v] > 0) {
+        if (!seen[v] && levelA[v] > 0) {
           seen[v] = 1;
-          this.bumpVar(v);
-          if (this.level[v] >= this.trailLim.length) pathC++;
+          if (bumpFast) {
+            actA[v] += varInc;
+            if (actA[v] > 1e100) {
+              for (let i2 = 0; i2 < this.nVars; i2++) actA[i2] *= 1e-100;
+              this.varInc *= 1e-100;
+              varInc = this.varInc;
+            }
+            let hi = heapPosA[v];
+            if (hi >= 0 && hi < this.heapSize) {
+              while (hi > 0) {
+                const par = (hi - 1) >> 1;
+                const a2 = heapA[hi], b2 = heapA[par];
+                if (!(actA[a2] > actA[b2] || (actA[a2] === actA[b2] && a2 < b2))) break;
+                heapA[hi] = b2; heapA[par] = a2;
+                heapPosA[a2] = par; heapPosA[b2] = hi;
+                hi = par;
+              }
+            }
+          } else if (bumpAll) this.bumpVar(v);
+          if (levelA[v] >= curLvl) pathC++;
           else learnt.push(q);
         }
       }
-      while (!seen[this.trail[idx] >> 1]) idx--;
-      p = this.trail[idx--];
+      while (!seen[trail[idx] >> 1]) idx--;
+      p = trail[idx--];
       seen[p >> 1] = 0;
       pathC--;
-      off = this.reason[p >> 1];
+      off = reasonA[p >> 1];
     } while (pathC > 0);
     learnt[0] = p ^ 1;
     // learnt minimization (recursive, MiniSat-style)
     const minimized = this.minimize(learnt);
+    if (this.bumpLearntOnly) for (const l of minimized) this.bumpVar(l >> 1);
+    if (this.chb) {
+      const alpha = this.chbAlpha;
+      for (const l of minimized) {
+        const v = l >> 1;
+        const gap = Math.max(1, this.conflicts - this.chbLast[v]);
+        this.chbScore[v] = (1 - alpha) * this.chbScore[v] + alpha / gap;
+        this.chbLast[v] = this.conflicts;
+        this.heapFix(v);
+      }
+      if (this.chbAlpha > 0.06) this.chbAlpha = Math.max(0.06, this.chbAlpha - 1e-6);
+    }
     let btLevel = 0, btIdx = 1;
     for (let i = 1; i < minimized.length; i++) {
       const lv = this.level[minimized[i] >> 1];
@@ -955,9 +1158,11 @@ class CDCL {
       const p = stack.pop();
       const off = this.reason[p >> 1];
       if (off === -1) { ok = false; break; }
-      const size = this.pool[off], base = off + 4;
+      let size, base = -1, other = 0;
+      if (off < 0) { size = 2; other = (-off - 2) >> 1; }
+      else { size = this.pool[off]; base = off + 4; }
       for (let k = 0; k < size; k++) {
-        const q = this.pool[base + k];
+        const q = base >= 0 ? this.pool[base + k] : (k === 0 ? p : other);
         const v = q >> 1;
         if (v === (p >> 1)) continue;
         if (!seen[v] && this.level[v] > 0) {
@@ -1030,13 +1235,20 @@ class CDCL {
   // [size, lbd, lits...] in pool.data, deduped by sorted-lits key, capped.
   // The old object-per-clause pool accumulated duplicates every attempt.
   exportToPool(pool, maxLbd = 6) {
-    for (const off of this.learnts) {
-      const lbd = this.pool[off + 2];
-      if (lbd > maxLbd) continue;
-      const size = this.pool[off];
-      const lits = Array.from(this.pool.subarray(off + 4, off + 4 + size));
-      const key = lits.slice().sort((a, b) => a - b).join(',');
-      if (pool.keys.has(key)) continue;
+    let scratch = this._expScratch || (this._expScratch = new Int32Array(4096));
+    const pushRec = (src, start, size, lbd) => {
+      if (size > scratch.length) this._expScratch = scratch = new Int32Array(size * 2);
+      // dedupe key: 53-bit hash of sorted lits (deterministic; collisions
+      // would only drop a pool clause, never affect soundness)
+      let h1 = 2166136261 ^ size, h2 = 424673 ^ size;
+      for (let i = 0; i < size; i++) scratch[i] = src[start + i];
+      for (let i = 1; i < size; i++) { const x = scratch[i]; let j = i - 1; while (j >= 0 && scratch[j] > x) { scratch[j + 1] = scratch[j]; j--; } scratch[j + 1] = x; }
+      for (let i = 0; i < size; i++) {
+        h1 = Math.imul(h1 ^ scratch[i], 16777619);
+        h2 = Math.imul(h2 ^ (scratch[i] + 0x9e3779b9), 2246822519);
+      }
+      const key = (h1 >>> 0) * 4294967296 + (h2 >>> 0);
+      if (pool.keys.has(key)) return;
       pool.keys.add(key);
       const need = pool.len + 2 + size;
       if (need > pool.data.length) {
@@ -1048,10 +1260,19 @@ class CDCL {
       }
       pool.data[pool.len++] = size;
       pool.data[pool.len++] = lbd;
-      for (const l of lits) pool.data[pool.len++] = l;
+      for (let i = 0; i < size; i++) pool.data[pool.len++] = src[start + i];
       pool.count++;
+    };
+    // Level-0 assignments are derived facts the next instance must not lose:
+    // export them as unit records (lbd 0 keeps them through the cap trim).
+    const l0 = this.trailLim.length ? this.trailLim[0] : this.trailLen;
+    for (let i = 0; i < l0; i++) pushRec(this.trail, i, 1, 0);
+    for (const off of this.learnts) {
+      const lbd = this.pool[off + 2];
+      if (lbd > maxLbd) continue;
+      pushRec(this.pool, off + 4, this.pool[off], lbd);
     }
-    if (pool.count > 24000) {
+    if (pool.count > 60000) {
       const recs = [];
       for (let p = 0; p < pool.len;) {
         const size = pool.data[p];
@@ -1059,23 +1280,49 @@ class CDCL {
         p += 2 + size;
       }
       recs.sort((a, b) => a.lbd - b.lbd || a.size - b.size || a.start - b.start);
-      const keep = recs.slice(0, 24000);
+      const keep = recs.slice(0, 60000);
       keep.sort((a, b) => a.start - b.start);
       const nd = new Int32Array(pool.data.length);
       let w = 0;
       const keys = new Set();
       for (const r of keep) {
-        const lits = Array.from(pool.data.subarray(r.start + 2, r.start + 2 + r.size));
-        keys.add(lits.slice().sort((a, b) => a - b).join(','));
+        let h1 = 2166136261 ^ r.size, h2 = 424673 ^ r.size;
+        for (let i = 0; i < r.size; i++) scratch[i] = pool.data[r.start + 2 + i];
+        for (let i = 1; i < r.size; i++) { const x = scratch[i]; let j = i - 1; while (j >= 0 && scratch[j] > x) { scratch[j + 1] = scratch[j]; j--; } scratch[j + 1] = x; }
+        for (let i = 0; i < r.size; i++) {
+          h1 = Math.imul(h1 ^ scratch[i], 16777619);
+          h2 = Math.imul(h2 ^ (scratch[i] + 0x9e3779b9), 2246822519);
+        }
+        keys.add((h1 >>> 0) * 4294967296 + (h2 >>> 0));
         nd[w++] = r.size;
         nd[w++] = r.lbd;
-        for (const l of lits) nd[w++] = l;
+        for (let i = 0; i < r.size; i++) nd[w++] = pool.data[r.start + 2 + i];
       }
       pool.data = nd;
       pool.len = w;
       pool.count = keep.length;
       pool.keys = keys;
     }
+  }
+  // Search-state transfer across chunk boundaries: activities + phases +
+  // varInc carry the VSIDS momentum a fresh instance would otherwise lose.
+  exportState() {
+    return {
+      activity: Float64Array.from(this.activity),
+      phase: Int8Array.from(this.phase),
+      varInc: this.varInc,
+      chbScore: this.chbScore ? Float64Array.from(this.chbScore) : null,
+      chbLast: this.chbLast ? Int32Array.from(this.chbLast) : null,
+      chbAlpha: this.chbAlpha,
+    };
+  }
+  importState(s) {
+    if (!s) return;
+    this.activity.set(s.activity);
+    this.phase.set(s.phase);
+    this.varInc = s.varInc;
+    if (this.chbScore && s.chbScore) { this.chbScore.set(s.chbScore); this.chbLast.set(s.chbLast); this.chbAlpha = s.chbAlpha; }
+    for (let i = (this.nVars >> 1) - 1; i >= 0; i--) this.heapDown(i);
   }
   importLearnts(pool) {
     for (let p = 0; p < pool.len;) {
@@ -1095,10 +1342,15 @@ class CDCL {
   // Level-0 probing inprocessing: failed literals learn; common implications
   // become units; cell implications become binary nogoods.
   probeRound(candidates, propBudget) {
+    this._deferHeap = true;
+    try { return this._probeRoundInner(candidates, propBudget); }
+    finally { this._deferHeap = false; this.heapRebuild(); }
+  }
+  _probeRoundInner(candidates, propBudget) {
     for (const v of candidates) this.lastProbe[v] = this.conflicts;
     const startProps = this.propagations;
     const probeSide = (l, list) => {
-      const mark = this.trail.length;
+      const mark = this.trailLen;
       this.trailLim.push(mark);
       this.enqueue(l);
       const confl = this.propagate();
@@ -1119,7 +1371,7 @@ class CDCL {
         return 'failed';
       }
       list.length = 0;
-      for (let i = mark; i < this.trail.length; i++) list.push(this.trail[i]);
+      for (let i = mark; i < this.trailLen; i++) list.push(this.trail[i]);
       this.cancelUntil(0);
       return list;
     };
@@ -1141,14 +1393,14 @@ class CDCL {
         let nb = 0;
         for (const y of setA) {
           if ((y >> 1) === v) continue;
-          if (nb < 24 && this.cellVarSet && this.cellVarSet.has(y >> 1)) {
+          if (nb < this.nbCap && this.cellVarSet && this.cellVarSet.has(y >> 1)) {
             this.addClause([lit(v, true), y], true); nb++;
           }
         }
         nb = 0;
         for (const y of setB) {
           if ((y >> 1) === v) continue;
-          if (nb < 24 && this.cellVarSet && this.cellVarSet.has(y >> 1)) {
+          if (nb < this.nbCap && this.cellVarSet && this.cellVarSet.has(y >> 1)) {
             this.addClause([lit(v, false), y], true); nb++;
           }
         }
@@ -1181,7 +1433,7 @@ class CDCL {
       const lv = this.litVal(l);
       if (lv === TRUE) { cut = k + 1; break; }
       if (lv === FALSE) { drop.add(k); continue; }
-      this.trailLim.push(this.trail.length);
+      this.trailLim.push(this.trailLen);
       this.enqueue(l ^ 1);
       const confl = this.propagate();
       if (confl !== -1) {
@@ -1225,6 +1477,11 @@ class CDCL {
     return 'shortened';
   }
   vivifyRound(propBudget) {
+    this._deferHeap = true;
+    try { return this._vivifyRoundInner(propBudget); }
+    finally { this._deferHeap = false; this.heapRebuild(); }
+  }
+  _vivifyRoundInner(propBudget) {
     const startProps = this.propagations;
     const cand = this.learnts.filter((o) => this.pool[o + 2] <= 8 && this.pool[o] >= 3);
     cand.sort((a, b) => this.pool[b] - this.pool[a] || a - b);
@@ -1245,14 +1502,14 @@ class CDCL {
     const baseLevel = this.trailLim.length;
     const startProps = this.propagations;
     const cands = (this.cellVarsArr || []).filter((v) => this.assigns[v] === UNDEF);
-    cands.sort((a, b) => this.activity[b] - this.activity[a] || a - b);
+    cands.sort((a, b) => this.scoreOf(b) - this.scoreOf(a) || a - b);
     const top = cands.slice(0, M);
     const decLits = [];
     for (let i = 0; i < baseLevel; i++) decLits.push(this.trail[this.trailLim[i]]);
     let bestLit = -1, bestScore = -1;
     const merges = [];
     const probeSide = (l, list) => {
-      const mark = this.trail.length;
+      const mark = this.trailLen;
       this.trailLim.push(mark);
       this.enqueue(l);
       const confl = this.propagate();
@@ -1276,7 +1533,7 @@ class CDCL {
         return { failed: true };
       }
       list.length = 0;
-      for (let i = mark; i < this.trail.length; i++) list.push(this.trail[i]);
+      for (let i = mark; i < this.trailLen; i++) list.push(this.trail[i]);
       this.cancelUntil(baseLevel);
       return { set: list };
     };
@@ -1300,7 +1557,7 @@ class CDCL {
       let added = 0;
       for (const y of r1.set) {
         if ((y >> 1) === v) continue;
-        if (this.pmMark[y] === epoch && this.assigns[y >> 1] === UNDEF && added < 6) {
+        if (this.pmMark[y] === epoch && this.assigns[y >> 1] === UNDEF && added < this.laMergeCap) {
           merges.push(y); added++;
         }
       }
@@ -1338,11 +1595,35 @@ class CDCL {
     const probeEvery = opts.probeEvery || 8000;
     const probeK = opts.probeK || 200;
     const probeBudget = opts.probeBudget || 2000000;
-    let nextProbe = probeEvery;
-    let nextVivify = opts.vivifyEvery || 8000;
+    this.nbCap = opts.nbCap ?? 24;
+    this.laMergeCap = opts.mergeCap ?? 6;
+    this.cellOnly = !!opts.cellOnly;
+    this.bumpLearntOnly = !!opts.bumpLearntOnly;
+    this.useTargetPhase = !!opts.targetPhase;
+    if (this.useTargetPhase && !this.targetPhase) { this.targetPhase = new Int8Array(this.nVars); this.bestTrail = 0; this.targetSaved = false; }
+    let ss = this._ss;
+    if (!ss || ss.gluQ !== (opts.gluQ ?? 50)) {
+      ss = this._ss = {
+        nextProbe: probeEvery,
+        nextVivify: opts.vivifyEvery || 8000,
+        nextReduce: null,
+        lastLa: -1000000,
+        gluQ: opts.gluQ ?? 50,
+        lbdQueue: new Int32Array(opts.gluQ ?? 50),
+        lbdQHead: 0, lbdQSize: 0, lbdQSum: 0, lbdGlobalSum: 0, lbdGlobalN: 0,
+      };
+    }
+    let nextProbe = ss.nextProbe;
+    let nextVivify = ss.nextVivify;
     const runProbe = () => {
-      const cands = (this.cellVarsArr || []).filter((v) => this.assigns[v] === UNDEF);
-      cands.sort((a, b) => this.activity[b] - this.activity[a] || a - b);
+      let cands;
+      if (opts.probeAll) {
+        cands = [];
+        for (let v = 0; v < this.nVars; v++) if (this.assigns[v] === UNDEF) cands.push(v);
+      } else {
+        cands = (this.cellVarsArr || []).filter((v) => this.assigns[v] === UNDEF);
+      }
+      cands.sort((a, b) => this.scoreOf(b) - this.scoreOf(a) || a - b);
       const r = this.probeRound(cands.slice(0, probeK), probeBudget);
       return r === 'unsat' ? 'unsat' : null;
     };
@@ -1350,23 +1631,30 @@ class CDCL {
       this.searchStarted = true;
       const r = runProbe();
       if (r) return r;
-      if (this.trail.length >= this.nVars) return 'sat';
+      if (this.trailLen >= this.nVars) return 'sat';
     }
-    let nextReduce = this.conflicts + (opts.reduceEvery || 2000);
+    let nextReduce = ss.nextReduce !== null ? ss.nextReduce : this.conflicts + (opts.reduceEvery || 2000);
     let pendingConfl = -1;
-    let lastLa = -1000000;
-    const gluQ = 50, gluF = 1.1;
-    const lbdQueue = new Int32Array(gluQ);
-    let lbdQHead = 0, lbdQSize = 0, lbdQSum = 0, lbdGlobalSum = 0, lbdGlobalN = 0;
+    let lastLa = ss.lastLa;
+    const gluQ = opts.gluQ ?? 50, gluF = opts.gluF ?? 1.1;
+    const lbdQueue = ss.lbdQueue;
+    let lbdQHead = ss.lbdQHead, lbdQSize = ss.lbdQSize, lbdQSum = ss.lbdQSum, lbdGlobalSum = ss.lbdGlobalSum, lbdGlobalN = ss.lbdGlobalN;
+    const saveSS = () => { ss.nextProbe = nextProbe; ss.nextVivify = nextVivify; ss.nextReduce = nextReduce; ss.lastLa = lastLa; ss.lbdQHead = lbdQHead; ss.lbdQSize = lbdQSize; ss.lbdQSum = lbdQSum; ss.lbdGlobalSum = lbdGlobalSum; ss.lbdGlobalN = lbdGlobalN; };
+    const stallConf = opts.stallConf || 0, maxProps = opts.maxProps || 0;
+    const laProbeOn = !!opts.laProbe, laMaxLevel = opts.laMaxLevel ?? 16, laEvery = opts.laEvery ?? 40;
+    const laM = opts.laM ?? 24, laBudget = opts.laBudget ?? 300000, laDecide = opts.laDecide !== false, laDecideMaxLevel = opts.laDecideMaxLevel ?? 999;
+    const vivifyOn = !!opts.vivify, vivifyBudget = opts.vivifyBudget || 2000000, vivifyEvery = opts.vivifyEvery || 8000;
+    const reduceEvery = opts.reduceEvery || 2000;
     for (;;) {
       const confl = pendingConfl !== -1 ? pendingConfl : this.propagate(); pendingConfl = -1;
       if (confl !== -1) {
         this.conflicts++;
-        if (this.trailLim.length === 0) return 'unsat';
+        if (stallConf && this.conflicts > 8000 && this.conflicts - (this._lastProgConf || 0) > stallConf && this.maxTrail < 0.45 * this.nVars && this.lvl0Max < 8000) { saveSS(); return 'stall'; }
+        if (this.trailLim.length === 0) { saveSS(); return 'unsat'; }
         const { learnt, btLevel, lbd } = this.analyze(confl);
         this.cancelUntil(btLevel);
         if (learnt.length === 1) {
-          if (!this.enqueue(learnt[0])) return 'unsat';
+          if (!this.enqueue(learnt[0])) { saveSS(); return 'unsat'; }
         } else {
           const off = this.addClause(learnt, true);
           this.pool[off + 2] = lbd;
@@ -1374,80 +1662,127 @@ class CDCL {
         }
         this.varInc *= 1 / this.varDecay;
         this.claInc *= 1 / 0.999;
-        if (this.conflicts >= maxConflicts) return 'budget';
-        if (opts.maxProps && this.propagations >= opts.maxProps) return 'budget';
         if (lbdQSize === gluQ) lbdQSum -= lbdQueue[lbdQHead];
         else lbdQSize++;
         lbdQueue[lbdQHead] = lbd; lbdQSum += lbd; lbdQHead = (lbdQHead + 1) % gluQ;
         lbdGlobalSum += lbd; lbdGlobalN++;
         if (lbdQSize === gluQ && lbdQSum / gluQ > gluF * (lbdGlobalSum / lbdGlobalN) && this.trailLim.length > 0) {
+          if (this.useTargetPhase && this.trailLen > this.bestTrail) {
+            this.bestTrail = this.trailLen;
+            for (let ti = 0; ti < this.trailLen; ti++) { const l = this.trail[ti]; this.targetPhase[l >> 1] = this.assigns[l >> 1] === TRUE ? 1 : 0; }
+            this.targetSaved = true;
+          }
           this.cancelUntil(0);
           lbdQSize = 0; lbdQSum = 0; lbdQHead = 0;
         }
         if (this.conflicts >= nextReduce) {
           this.reduceDB();
-          nextReduce = this.conflicts + (opts.reduceEvery || 2000);
+          nextReduce = this.conflicts + reduceEvery;
         }
         if (probe && this.conflicts >= nextProbe && this.trailLim.length === 0) {
           const r = runProbe();
-          if (r) return r;
+          if (r) { saveSS(); return r; }
           nextProbe = this.conflicts + probeEvery;
-          if (this.trail.length >= this.nVars) return 'sat';
+          if (this.trailLen >= this.nVars) { saveSS(); return 'sat'; }
         }
-        if (opts.vivify && this.conflicts >= nextVivify && this.trailLim.length === 0) {
-          const r = this.vivifyRound(opts.vivifyBudget || 2000000);
-          if (r === 'unsat') return 'unsat';
-          nextVivify = this.conflicts + (opts.vivifyEvery || 8000);
-          if (this.trail.length >= this.nVars) return 'sat';
+        if (vivifyOn && this.conflicts >= nextVivify && this.trailLim.length === 0) {
+          const r = this.vivifyRound(vivifyBudget);
+          if (r === 'unsat') { saveSS(); return 'unsat'; }
+          nextVivify = this.conflicts + vivifyEvery;
+          if (this.trailLen >= this.nVars) { saveSS(); return 'sat'; }
         }
+        if (this.conflicts >= maxConflicts) { saveSS(); return 'budget'; }
+        if (maxProps && this.propagations >= maxProps) { saveSS(); return 'budget'; }
       } else {
+        if (this.trailLen > this.maxTrail) { this.maxTrail = this.trailLen; this._lastProgConf = this.conflicts; }
+        const l0 = this.trailLim.length ? this.trailLim[0] : this.trailLen;
+        if (l0 > this.lvl0Max) { this.lvl0Max = l0; this._lastProgConf = this.conflicts; }
         let decLit = -1;
-        if (opts.laProbe && this.trailLim.length <= (opts.laMaxLevel ?? 16) && this.decisions - lastLa >= (opts.laEvery ?? 40)) {
+        if (laProbeOn && this.trailLim.length <= laMaxLevel && this.decisions - lastLa >= laEvery) {
           lastLa = this.decisions;
-          const r = this.laProbe(opts.laM ?? 24, opts.laBudget ?? 300000);
-          if (r.unsat) return 'unsat';
+          const r = this.laProbe(laM, laBudget);
+          if (r.unsat) { saveSS(); return 'unsat'; }
           if (r.confl !== undefined) { pendingConfl = r.confl; continue; }
-          if (r.lit !== -1 && opts.laDecide !== false && this.trailLim.length <= (opts.laDecideMaxLevel ?? 999) && this.assigns[r.lit >> 1] === UNDEF) decLit = r.lit;
-          if (this.conflicts >= maxConflicts) return 'budget';
-          if (opts.maxProps && this.propagations >= opts.maxProps) return 'budget';
+          if (r.lit !== -1 && laDecide && this.trailLim.length <= laDecideMaxLevel && this.assigns[r.lit >> 1] === UNDEF) decLit = r.lit;
+          if (this.conflicts >= maxConflicts) { saveSS(); return 'budget'; }
+          if (maxProps && this.propagations >= maxProps) { saveSS(); return 'budget'; }
         }
         if (decLit !== -1) {
           this.decisions++;
-          this.trailLim.push(this.trail.length);
-          this.enqueue(decLit);
+          this.trailLim.push(this.trailLen);
+          this.assigns[decLit >> 1] = (decLit & 1) === 1 ? 2 : 1;
+          this.level[decLit >> 1] = this.trailLim.length;
+          this.reason[decLit >> 1] = -1;
+          this.trail[this.trailLen++] = decLit;
           continue;
         }
         let v = this.pickVar();
         if (v === -1) {
-          if (this.trail.length >= this.nVars) return 'sat';
+          if (this.trailLen >= this.nVars) { saveSS(); return 'sat'; }
           for (let i = 0; i < this.nVars; i++) if (this.assigns[i] === UNDEF) { v = i; break; }
-          if (v === -1) return 'sat';
+          if (v === -1) { saveSS(); return 'sat'; }
         }
         this.decisions++;
-        this.trailLim.push(this.trail.length);
-        this.enqueue(lit(v, this.phase[v] !== 1));
+        this.trailLim.push(this.trailLen);
+        const ph = (this.useTargetPhase && this.targetSaved) ? this.targetPhase[v] : this.phase[v];
+        this.assigns[v] = ph === 1 ? 1 : 2;
+        this.level[v] = this.trailLim.length;
+        this.reason[v] = -1;
+        this.trail[this.trailLen++] = lit(v, ph !== 1);
       }
     }
   }
 }
 
-function makeCDCLFor(P, opts = {}) {
+const cnfCache = new WeakMap();
+function encodeCached(P) {
+  let e = cnfCache.get(P);
+  if (e) return e;
   const { cnf, cellVar } = buildCNF(P);
-  const initPhase = new Int8Array(cnf.nVars);
+  cnf.data = cnf.data.subarray(0, cnf.len);
+  const basePhase = new Int8Array(cnf.nVars);
   const rm = [], cm = [];
   for (let y = 0; y < P.H; y++) rm.push(lineMarginals(P.W, P.rows[y]));
   for (let x = 0; x < P.W; x++) cm.push(lineMarginals(P.H, P.cols[x]));
   for (let y = 0; y < P.H; y++) for (let x = 0; x < P.W; x++) {
-    initPhase[cellVar[y * P.W + x]] = (rm[y][x] + cm[x][y]) >= 1 ? 1 : 0;
+    basePhase[cellVar[y * P.W + x]] = (rm[y][x] + cm[x][y]) >= 1 ? 1 : 0;
   }
   const rowCnt = P.rows.map((c) => countPlacements(P.W, c));
   const colCnt = P.cols.map((c) => countPlacements(P.H, c));
   const tight = new Float64Array(P.W * P.H);
   for (let y = 0; y < P.H; y++) for (let x = 0; x < P.W; x++) tight[y * P.W + x] = Math.min(rowCnt[y], colCnt[x]);
   const probeOrder = Array.from(cellVar).sort((a, b) => tight[a] - tight[b] || a - b);
-  const cdOpts = { initPhase, cellVars: cellVar, probeOrder, keepLbd: opts.keepLbd };
+  e = { cnf, cellVar, basePhase, probeOrder, rm, cm };
+  cnfCache.set(P, e);
+  return e;
+}
+function evictCNF(P) {
+  const e = cnfCache.get(P);
+  if (e) { try { e.cnf.data.buffer.transfer(0); } catch {} cnfCache.delete(P); }
+}
+function makeCDCLFor(P, opts = {}) {
+  const { cnf, cellVar, basePhase, probeOrder, rm, cm } = encodeCached(P);
+  const initPhase = Int8Array.from(basePhase);
+  if (opts.phaseFlip) {
+    for (let i = 0; i < P.W * P.H; i++) initPhase[cellVar[i]] ^= 1;
+  }
+  if (opts.phaseHash !== undefined) {
+    // deterministic pseudo-random phases from a seed (portfolio diversity)
+    let s = (opts.phaseHash * 2654435761) >>> 0;
+    for (let i = 0; i < P.W * P.H; i++) {
+      s = (s * 1664525 + 1013904223) >>> 0;
+      initPhase[cellVar[i]] = (s >>> 31) & 1;
+    }
+  }
+  if (opts.phaseMarginal !== undefined) {
+    // marginal-threshold phases: filled iff rm+cm >= t (t=1 is default)
+    const t = opts.phaseMarginal;
+    for (let y = 0; y < P.H; y++) for (let x = 0; x < P.W; x++) {
+      initPhase[cellVar[y * P.W + x]] = (rm[y][x] + cm[x][y]) >= t ? 1 : 0;
+    }
+  }
+  const cdOpts = { initPhase, cellVars: cellVar, probeOrder, keepLbd: opts.keepLbd, chb: opts.chb, varDecay: opts.varDecay, actSeed: opts.actSeed };
   const cd = new CDCL(cnf, cdOpts);
-  try { if (cnf.data.buffer.transfer) cnf.data.buffer.transfer(0); } catch {}
   return { cd, cellVar };
 }
 
@@ -1459,19 +1794,267 @@ const CFG = {
   C: { probe: true, probeEvery: 4000, reduceEvery: 4000, keepLbd: 4 },
   D: { probe: true, laProbe: true, vivify: true },
 };
-const ATTEMPT_TAIL = [
-  { cfg: 'A', conflicts: 40000 },
-  { cfg: 'N', conflicts: 45000 },
-  { cfg: 'L4', conflicts: 60000 },
-  { cfg: 'B', conflicts: 70000 },
-  { cfg: 'C', conflicts: 45000 },
-  { cfg: 'D', conflicts: 70000 },
-  { cfg: 'A', conflicts: 90000 },
-  { cfg: 'L4', conflicts: 100000 },
-];
-const PROP_BUDGET = 84000000;
-const PER_BIG_PROPS = 78000000;
+if (KNOBS.cfg) for (const k of Object.keys(KNOBS.cfg)) CFG[k] = { ...(CFG[k] || {}), ...KNOBS.cfg[k] };
+const PROP_BUDGET = 186000000;
+const PER_BIG_PROPS = 150000000;
 const V1_TOTAL_BUDGET = 2200000;
+
+function gridFromCD(cd, cellVar, P) {
+  const grid = new Int8Array(P.W * P.H);
+  for (let i = 0; i < P.W * P.H; i++) grid[i] = cd.assigns[cellVar[i]] === 1 ? 1 : 2;
+  return grid;
+}
+function newPool() { return { data: new Int32Array(1 << 16), len: 0, count: 0, keys: new Set() }; }
+
+// Portfolio v7: exact-continuation checkpoints. A-probe (1500c dpc, 4500c
+// biteA) on every big; A-band bigs keep the probe instance as their attempt
+// instance (probeBudget 800k is non-binding, trajectory identical to a fresh
+// A attempt). N/L4 bigs get a fresh cfg instance checkpointed at 4500c.
+// Order by score = biteA + 30000*mtFrac; mains continue in place with
+// reserve-based caps. Attempts 2+ (config switches) run fresh with pool
+// import in the redistribution phases.
+function solveBigsV7(bigs, results, ctx) {
+  const BIG_BUDGET = PROP_BUDGET - (ctx.smallReserve ?? K('smallReserve', 8000000));
+  const stallConf = K('stallConf', 12000);
+  const bands = K('bands', [3.4, 2.6]);
+  const bigState = new Map();
+  for (const { id, P } of bigs) {
+    const { cd, cellVar } = makeCDCLFor(P, CFG.A);
+    let r = cd.search(1500, { ...CFG.A, probeBudget: 800000 });
+    const dpc = cd.decisions / Math.max(1, cd.conflicts);
+    if (r === 'budget') r = cd.search(K('probeConf2', 2500), { ...CFG.A, probeBudget: 800000 });
+    ctx.satProps += cd.propagations;
+    const first = dpc >= bands[0] ? 'A' : dpc >= bands[1] ? 'N' : 'L4';
+    const st = {
+      pool: newPool(), cd: null, cellVar: null,
+      props: cd.propagations, confs: cd.conflicts,
+      trail: cd.trailLen, decPerConf: dpc, bite: cd.lvl0Max, nVars: cd.nVars,
+      mtFrac: cd.maxTrail / cd.nVars,
+      solved: false, grid: null, log: [],
+      first, ranked: [first, ...['A', 'N', 'L4'].filter((c) => c !== first)],
+    };
+    st.score = st.bite + 30000 * st.mtFrac;
+    st.promising = st.score >= K('scoreThresh', 14000);
+    st.mainEndConfs = cd.conflicts; st.mainEndProps = cd.propagations;
+    if (r === 'sat') { st.grid = gridFromCD(cd, cellVar, P); st.solved = verifyGrid(P, st.grid); }
+    // retention: A-band bigs keep the probe instance as their main instance
+    // (exact continuation, no replay); N/L4 probe instances are disposed
+    // (their checkpoint instance replaces them).
+    if (!st.solved) cd.exportToPool(st.pool, 6);
+    if (!st.solved && first === 'A') { st.cd = cd; st.cellVar = cellVar; }
+    else cd.dispose();
+    evictCNF(P);
+    bigState.set(id, st);
+  }
+  const bigOrder = [...bigs].sort((a, b) => bigState.get(b.id).score - bigState.get(a.id).score || (a.id < b.id ? -1 : 1));
+
+  const runAtt = (P, st, att, cap, importPool) => {
+    const cfg = { ...CFG[att.cfg], ...(att.extra || {}), stallConf };
+    const { cd, cellVar } = makeCDCLFor(P, cfg);
+    evictCNF(P);
+    if (importPool && st.pool.count) cd.importLearnts(st.pool);
+    const r = cd.search(att.conflicts, { ...cfg, maxProps: cap });
+    ctx.satProps += cd.propagations; st.props += cd.propagations; st.confs += cd.conflicts;
+    st.log.push({ cfg: att.cfg, extra: att.extra || null, confs: cd.conflicts, props: cd.propagations, r });
+    if (r === 'sat') {
+      st.grid = gridFromCD(cd, cellVar, P);
+      st.solved = verifyGrid(P, st.grid);
+      cd.dispose();
+      return true;
+    }
+    cd.exportToPool(st.pool, 6);
+    cd.dispose();
+    return false;
+  };
+
+  // mains: continue checkpoint instances in score order
+  for (let i = 0; i < bigOrder.length; i++) {
+    const { id, P } = bigOrder[i];
+    const st = bigState.get(id);
+    if (st.solved) continue;
+    if (!st.cd) {
+      // N/L4 bigs build their instance at main time: checkpoint segment
+      // first, then the capped main search continues the same instance.
+      const built = makeCDCLFor(P, CFG[st.first]);
+      st.cd = built.cd; st.cellVar = built.cellVar;
+      evictCNF(P);
+      const r0 = st.cd.search(K('ckptConf', 1500), { ...CFG[st.first] });
+      ctx.satProps += st.cd.propagations; st.props += st.cd.propagations; st.confs += st.cd.conflicts;
+      st.mainEndConfs = st.cd.conflicts; st.mainEndProps = st.cd.propagations;
+      st.mainMtFrac = st.cd.maxTrail / st.nVars;
+      st.log.push({ cfg: st.first, confs: st.cd.conflicts, props: st.cd.propagations, r: 'ckpt:' + r0 });
+      if (r0 === 'sat') {
+        st.grid = gridFromCD(st.cd, st.cellVar, P);
+        st.solved = verifyGrid(P, st.grid);
+        st.cd.dispose(); st.cd = null;
+        continue;
+      }
+      st.cd.exportToPool(st.pool, 6);
+    }
+    let reserve = K('deepenReserveTotal', 20000000);
+    for (let j = i + 1; j < bigOrder.length; j++) {
+      const s2 = bigState.get(bigOrder[j].id);
+      if (s2.solved) continue;
+      reserve += s2.promising ? K('reserveProm', 30000000) : s2.first === 'A' ? K('reserveA', 30000000) : 0;
+    }
+    let cap = Math.min(BIG_BUDGET - ctx.satProps - reserve, PER_BIG_PROPS - st.props);
+    if (st.promising) cap = Math.min(cap, st.score >= 20000 ? K('promCap', 85000000) : st.score >= 18000 ? K('promCap2', 45000000) : K('promCap3', 30000000));
+    if (!st.promising && st.first !== 'A') cap = Math.min(cap, K('shallowCap', 4000000));
+    if (!st.promising && st.first === 'A') cap = Math.min(cap, K('aCap', 35000000));
+    if (cap <= 0) continue; // keep cd alive for deepen phase
+    const cd = st.cd;
+    const cfg = { ...CFG[st.first], stallConf };
+    const propsBefore = cd.propagations, confsBefore = cd.conflicts;
+    const r = cd.search(220000, { ...cfg, maxProps: cd.propagations + cap });
+    const dProps = cd.propagations - propsBefore, dConfs = cd.conflicts - confsBefore;
+    ctx.satProps += dProps; st.props += dProps; st.confs += dConfs;
+    st.log.push({ cfg: st.first, confs: dConfs, props: dProps, r });
+    if (r === 'sat') {
+      st.grid = gridFromCD(cd, st.cellVar, P);
+      st.solved = verifyGrid(P, st.grid);
+      cd.dispose(); st.cd = null;
+    }
+    // retention: unsolved main instances stay alive for the deepen phase
+    // (exact continuation, no recreate replay).
+    st.mainEndConfs = cd.conflicts; st.mainEndProps = cd.propagations;
+    // memory bound: at most 2 finished unsolved instances stay alive; the
+    // one with the least search progress (maxTrail fraction) is disposed
+    // (deepen recreates it exactly if reached).
+    st.mainMtFrac = cd.maxTrail / st.nVars;
+    {
+      const alive = bigOrder.filter((b) => { const s = bigState.get(b.id); return s.cd && !s.solved; });
+      if (alive.length > 2) {
+        alive.sort((a, b) => (bigState.get(a.id).mainMtFrac ?? 0) - (bigState.get(b.id).mainMtFrac ?? 0) || bigState.get(a.id).score - bigState.get(b.id).score || (a.id < b.id ? -1 : 1));
+        const victim = bigState.get(alive[0].id);
+        victim.cd.exportToPool(victim.pool, 6);
+        victim.cd.dispose(); victim.cd = null;
+      }
+    }
+  }
+
+  // deepen phase: continue unsolved checkpoint instances. Round 1 gives
+  // every big a small continuation (ascending score); round 2 concentrates
+  // the remaining budget on the bigs whose level-0 progress grew most.
+  const deepenOrder = bigOrder.filter((b) => !bigState.get(b.id).solved)
+    .sort((a, b) => bigState.get(b.id).score - bigState.get(a.id).score || (a.id < b.id ? -1 : 1));
+  const deepenRun = (P, st, cap, tag) => {
+    if (cap <= 0) return;
+    const cd = st.cd;
+    const cfg = { ...CFG[st.first], stallConf };
+    const propsBefore = cd.propagations, confsBefore = cd.conflicts;
+    const r = cd.search(220000, { ...cfg, maxProps: cd.propagations + cap });
+    const dProps = cd.propagations - propsBefore, dConfs = cd.conflicts - confsBefore;
+    ctx.satProps += dProps; st.props += dProps; st.confs += dConfs;
+    st.log.push({ cfg: st.first, confs: dConfs, props: dProps, r: tag + r });
+    if (r === 'sat') {
+      st.grid = gridFromCD(cd, st.cellVar, P);
+      st.solved = verifyGrid(P, st.grid);
+      cd.dispose(); st.cd = null;
+    }
+  };
+  const deepenRecreate = (P, st) => {
+    const { cd, cellVar } = makeCDCLFor(P, CFG[st.first]);
+    evictCNF(P);
+    if (st.first === 'A') cd.search(K('probeConf2', 2500), { ...CFG.A, probeBudget: 800000 });
+    else cd.search(K('ckptConf', 1500), { ...CFG[st.first] });
+    cd.search(st.mainEndConfs, { ...CFG[st.first], stallConf, maxProps: st.mainEndProps });
+    ctx.satProps += cd.propagations; st.props += cd.propagations; st.confs += cd.conflicts;
+    st.cd = cd; st.cellVar = cellVar;
+    st.lvl0Before = cd.lvl0Max;
+  };
+  for (let i = 0; i < deepenOrder.length; i++) {
+    const { id, P } = deepenOrder[i];
+    const st = bigState.get(id);
+    if (st.solved) continue;
+    if (!st.cd) deepenRecreate(P, st);
+    else st.lvl0Before = st.cd.lvl0Max;
+    const left = deepenOrder.length - i - 1;
+    const cap = Math.min(K('deepenCap1', 6000000), PER_BIG_PROPS - st.props, BIG_BUDGET - ctx.satProps - K('deepenReserve', 3000000) * left);
+    deepenRun(P, st, cap, 'deepen1:');
+    if (st.cd) {
+      st.deepen1EndConfs = st.cd.conflicts; st.deepen1EndProps = st.cd.propagations; st.trailFrac = st.cd.trailLen / st.nVars;
+      if (st.trailFrac < 0.15) { st.cd.exportToPool(st.pool, 6); st.cd.dispose(); st.cd = null; }
+    }
+  }
+  const round2 = deepenOrder.filter((b) => { const s = bigState.get(b.id); return !s.solved && (s.cd || (s.trailFrac || 0) >= 0.15); })
+    .sort((a, b) => {
+      const sa = bigState.get(a.id), sb = bigState.get(b.id);
+      return (sb.trailFrac || 0) - (sa.trailFrac || 0) || sb.score - sa.score || (a.id < b.id ? -1 : 1);
+    });
+  for (let i = 0; i < round2.length; i++) {
+    const { id, P } = round2[i];
+    const st = bigState.get(id);
+    const left = round2.length - i - 1;
+    if (!st.cd) {
+      deepenRecreate(P, st);
+      // replay deepen round 1 as well
+      const cd = st.cd;
+      const pb = cd.propagations;
+      cd.search(st.deepen1EndConfs ?? st.mainEndConfs, { ...CFG[st.first], stallConf, maxProps: st.deepen1EndProps ?? st.mainEndProps });
+      ctx.satProps += cd.propagations - pb; st.props += cd.propagations - pb;
+    }
+    const cap = Math.min(K('deepenCap', 70000000), PER_BIG_PROPS - st.props, BIG_BUDGET - ctx.satProps - K('deepenReserve', 3000000) * left);
+    deepenRun(P, st, cap, 'deepen2:');
+    if (st.cd) { st.cd.exportToPool(st.pool, 6); st.cd.dispose(); st.cd = null; }
+  }
+  for (const { id } of deepenOrder) {
+    const st = bigState.get(id);
+    if (st.cd) { st.cd.exportToPool(st.pool, 6); st.cd.dispose(); st.cd = null; }
+  }
+
+  // mid-score concentration: long first-cfg attempts with pool import
+  const mid = bigOrder.filter((b) => { const s = bigState.get(b.id); return !s.solved && s.score >= K('midThresh', 10000); });
+  for (const { id, P } of mid) {
+    const st = bigState.get(id);
+    const cap = Math.min(K('midProps', 70000000), PER_BIG_PROPS - st.props, BIG_BUDGET - ctx.satProps);
+    if (cap <= 0) break;
+    runAtt(P, st, { cfg: st.first, conflicts: 200000 }, cap, true);
+  }
+  // config-switch attempts for unsolved promising/mid bigs
+  for (const { id, P } of bigOrder) {
+    const st = bigState.get(id);
+    if (st.solved || st.score < K('midThresh', 10000)) continue;
+    const cap = Math.min(K('altProps', 45000000), PER_BIG_PROPS - st.props, BIG_BUDGET - ctx.satProps);
+    if (cap <= 0) break;
+    runAtt(P, st, { cfg: st.ranked[1], conflicts: 140000 }, cap, true);
+  }
+  // variants redistribution (hopeless capped at 2 attempts)
+  const variants = K('variants', [
+    { cfg: 'L4', extra: { phaseHash: 7 } },
+    { cfg: 'A', extra: { actSeed: 2 } },
+    { cfg: 'N', extra: { phaseHash: 13 } },
+    { cfg: 'B', extra: {} },
+    { cfg: 'L4', extra: { laDecideMaxLevel: 8 } },
+    { cfg: 'D', extra: {} },
+  ]);
+  let vi = 0, guard = 0;
+  while (ctx.satProps < BIG_BUDGET && guard++ < 40) {
+    const unsolved = bigOrder.filter((b) => !bigState.get(b.id).solved);
+    if (!unsolved.length) break;
+    let progressed = false;
+    for (const { id, P } of unsolved) {
+      const st = bigState.get(id);
+      if (st.score < K('midThresh', 10000) && (st.variantAttempts || 0) >= 2) continue;
+      const cap = Math.min(K('redistProps', 30000000), PER_BIG_PROPS - st.props, BIG_BUDGET - ctx.satProps);
+      if (cap <= 0) continue;
+      const v = variants[vi++ % variants.length];
+      st.variantAttempts = (st.variantAttempts || 0) + 1;
+      runAtt(P, st, { cfg: v.cfg, conflicts: 120000, extra: v.extra }, cap, true);
+      progressed = true;
+      if (ctx.satProps >= BIG_BUDGET) break;
+    }
+    if (!progressed) break;
+  }
+  for (const { id } of bigOrder) {
+    const st = bigState.get(id);
+    results.set(id, { solved: st.solved, grid: st.grid });
+  }
+  return { bigOrder, bigState };
+}
+
+function solveBigs(bigs, results, ctx) {
+  return solveBigsV7(bigs, results, ctx);
+}
 
 function solveSet(instances) {
   const results = new Map();
@@ -1500,92 +2083,49 @@ function solveSet(instances) {
     const prev = results.get(id);
     results.set(id, { solved: r.solved, grid: r.solved ? r.grid : prev.grid });
   }
-  // SAT probe phase: order bigs by trail length, pick first config by decisions/conflict
-  const bigState = new Map();
-  for (const { id, P } of bigs) {
-    const { cd, cellVar } = makeCDCLFor(P, CFG.A);
-    const r = cd.search(1500, { ...CFG.A, probeBudget: 800000 });
-    satProps += cd.propagations;
-    const st = {
-      pool: { data: new Int32Array(1 << 16), len: 0, count: 0, keys: new Set() },
-      props: cd.propagations, confs: cd.conflicts,
-      trail: cd.trail.length, decPerConf: cd.decisions / Math.max(1, cd.conflicts),
-      solved: false, grid: null,
-    };
-    if (r === 'sat') {
-      st.grid = new Int8Array(P.W * P.H);
-      for (let i = 0; i < P.W * P.H; i++) st.grid[i] = cd.assigns[cellVar[i]] === 1 ? 1 : 2;
-      st.solved = verifyGrid(P, st.grid);
-    }
-    cd.dispose();
-    bigState.set(id, st);
-  }
-  const bigOrder = [...bigs].sort((a, b) => bigState.get(a.id).trail - bigState.get(b.id).trail || (a.id < b.id ? -1 : 1));
-  for (const { id } of bigOrder) {
-    const st = bigState.get(id);
-    const first = st.decPerConf >= 3.4 ? 'A' : st.decPerConf >= 2.6 ? 'N' : 'L4';
-    st.attempts = [{ cfg: first, conflicts: 60000 }, ...ATTEMPT_TAIL.filter((a) => a.cfg !== first || a.conflicts > 60000)];
-    st.attIdx = 0;
-  }
-  const ROUND_ALLOW = [48000000, Infinity];
-  for (let round = 0; round < ROUND_ALLOW.length; round++) {
-    if (round === 1) {
-      // v1 pass on bigs still unsolved after SAT round 1 (starved bigs
-      // first): v1-easy bigs are cheap wins the SAT budget never reached.
-      let v1BigWork = 0;
-      for (let bi = bigOrder.length - 1; bi >= 0; bi--) {
-        const { id, P } = bigOrder[bi];
-        const st = bigState.get(id);
-        if (st.solved) continue;
-        const b = Math.max(0, Math.min(220000, 500000 - v1BigWork));
-        if (b <= 0) break;
-        const v = solveV1(P, b);
-        v1BigWork += v.work;
-        if (v.solved && verifyGrid(P, v.grid)) { st.solved = true; st.grid = v.grid; }
-      }
-    }
-    for (const { id, P } of bigOrder) {
-      const st = bigState.get(id);
-      if (st.solved) continue;
-      const roundStart = st.props;
-      while (st.attIdx < st.attempts.length) {
-        const globalLeft = PROP_BUDGET - satProps;
-        const bigLeft = PER_BIG_PROPS - st.props;
-        const roundLeft = ROUND_ALLOW[round] - (st.props - roundStart);
-        if (globalLeft <= 0 || bigLeft <= 0 || roundLeft <= 0) break;
-        const att = st.attempts[st.attIdx++];
-        const { cd, cellVar } = makeCDCLFor(P, CFG[att.cfg]);
-        if (st.pool.count) cd.importLearnts(st.pool);
-        const r = cd.search(att.conflicts, { ...CFG[att.cfg], maxProps: Math.min(globalLeft, bigLeft, roundLeft) });
-        satProps += cd.propagations; st.props += cd.propagations; st.confs += cd.conflicts;
-        if (r === 'sat') {
-          st.grid = new Int8Array(P.W * P.H);
-          for (let i = 0; i < P.W * P.H; i++) st.grid[i] = cd.assigns[cellVar[i]] === 1 ? 1 : 2;
-          st.solved = verifyGrid(P, st.grid);
-          cd.dispose();
-          break;
-        }
-        cd.exportToPool(st.pool, 6);
-        cd.dispose();
-      }
-    }
-  }
-  for (const { id, P } of bigOrder) {
-    const st = bigState.get(id);
-    results.set(id, { solved: st.solved, grid: st.grid });
-  }
-  // SAT fallback for v1-failed smalls with leftover budget
+  const hardSmalls = smalls.some(({ id }) => !results.get(id).solved);
+  const ctx = { satProps, smallReserve: hardSmalls ? K('hardSmallReserve', 85000000) : K('smallReserve', 8000000) };
+  const { bigOrder, bigState } = solveBigs(bigs, results, ctx);
+  satProps = ctx.satProps;
+  // SAT fallback for v1-failed smalls with leftover budget: dpc-probe picks
+  // the config; stall exit bounds waste on hopeless ones.
+  const fbBands = K('bands', [3.4, 2.6]);
   for (const { id, P } of smalls) {
     if (results.get(id).solved || satProps >= PROP_BUDGET) continue;
-    const { cd, cellVar } = makeCDCLFor(P, CFG.N);
-    const r = cd.search(20000, { ...CFG.N, maxProps: PROP_BUDGET - satProps });
-    satProps += cd.propagations;
-    if (r === 'sat') {
-      const grid = new Int8Array(P.W * P.H);
-      for (let i = 0; i < P.W * P.H; i++) grid[i] = cd.assigns[cellVar[i]] === 1 ? 1 : 2;
-      if (verifyGrid(P, grid)) results.set(id, { solved: true, grid });
+    const pool = newPool();
+    let first = 'N';
+    {
+      const { cd, cellVar } = makeCDCLFor(P, CFG.A);
+      evictCNF(P);
+      const r = cd.search(1500, { ...CFG.A, probeBudget: 800000 });
+      satProps += cd.propagations;
+      const dpc = cd.decisions / Math.max(1, cd.conflicts);
+      first = dpc >= fbBands[0] ? 'A' : dpc >= fbBands[1] ? 'N' : 'L4';
+      if (r === 'sat') {
+        const grid = gridFromCD(cd, cellVar, P);
+        if (verifyGrid(P, grid)) results.set(id, { solved: true, grid });
+      }
+      cd.dispose();
     }
-    cd.dispose();
+    if (results.get(id).solved) continue;
+    const ranked = [first, ...['A', 'N', 'L4'].filter((c) => c !== first)];
+    for (let ai = 0; ai < ranked.length; ai++) {
+      if (satProps >= PROP_BUDGET) break;
+      const cfg = { ...CFG[ranked[ai]], stallConf: K('stallConf', 30000) };
+      const { cd, cellVar } = makeCDCLFor(P, cfg);
+      evictCNF(P);
+      if (ai > 0 && pool.count) cd.importLearnts(pool);
+      const r = cd.search(K('fbConf', 160000), { ...cfg, maxProps: PROP_BUDGET - satProps });
+      satProps += cd.propagations;
+      if (r === 'sat') {
+        const grid = gridFromCD(cd, cellVar, P);
+        if (verifyGrid(P, grid)) results.set(id, { solved: true, grid });
+        cd.dispose();
+        break;
+      }
+      cd.exportToPool(pool, 6);
+      cd.dispose();
+    }
   }
   // well-formed fill for anything still unsolved
   for (const { id, P } of instances) {
@@ -1597,6 +2137,13 @@ function solveSet(instances) {
     }
     if (!r.grid) r.grid = new Int8Array(P.W * P.H).fill(E);
   }
+  solveSet.lastStats = {
+    satProps, v1Spent,
+    bigs: bigOrder.map(({ id }) => {
+      const st = bigState.get(id);
+      return { id, trail: st.trail, decPerConf: +st.decPerConf.toFixed(2), first: st.first, solved: st.solved, props: st.props, confs: st.confs, log: st.log, probes: st.probes || null, ranked: st.ranked || null, bite: st.bite ?? null };
+    }),
+  };
   return results;
 }
 
