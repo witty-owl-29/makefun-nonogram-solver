@@ -2416,15 +2416,19 @@ function bpLineMarginals(clue, w, out) {
   }
   return true;
 }
-function bpMarginals(P, opsBudget) {
+function bpMarginals(P, opsBudget, roundsOpt, dampOpt, orderOpt, fixed) {
   const W = P.W, H = P.H, N = W * H;
   const msgR = new Float64Array(N).fill(0.5), msgC = new Float64Array(N).fill(0.5);
   const w = new Float64Array(70), m = new Float64Array(70);
   let ops = 0;
   const lineOps = (clue, n) => n * (clue.length + 1) * 4;
-  for (let round = 0; round < K('bpRounds', 60); round++) {
+  const rounds = roundsOpt !== undefined ? roundsOpt : K('bpRounds', 60);
+  const damp = dampOpt !== undefined ? dampOpt : K('bpDamp', 0.3);
+  const order = orderOpt || 0;
+  for (let round = 0; round < rounds; round++) {
     let maxDelta = 0;
-    for (let li = 0; li < H + W; li++) {
+    for (let lix = 0; lix < H + W; lix++) {
+      const li = order === 1 ? (H + W - 1 - lix) : order === 2 ? (lix < W ? H + lix : lix - W) : lix;
       const isRow = li < H;
       const clue = isRow ? P.rows[li] : P.cols[li - H];
       const n = isRow ? W : H;
@@ -2432,16 +2436,18 @@ function bpMarginals(P, opsBudget) {
       if (ops > opsBudget) break;
       for (let i = 0; i < n; i++) {
         const c = isRow ? li * W + i : i * W + (li - H);
+        if (fixed && fixed[c] >= 0) { w[i] = fixed[c] ? 1 - 1e-9 : 1e-9; continue; }
         const v = isRow ? msgC[c] : msgR[c];
         w[i] = v < 1e-9 ? 1e-9 : v > 1 - 1e-9 ? 1 - 1e-9 : v;
       }
       if (!bpLineMarginals(clue, w.subarray(0, n), m)) return null;
       for (let i = 0; i < n; i++) {
         const c = isRow ? li * W + i : i * W + (li - H);
+        if (fixed && fixed[c] >= 0) continue;
         const a1 = m[i] / w[i], a0 = (1 - m[i]) / (1 - w[i]);
         const cav = a1 / (a1 + a0);
         const tgt = isRow ? msgR : msgC;
-        const nv = tgt[c] * K('bpDamp', 0.3) + cav * (1 - K('bpDamp', 0.3));
+        const nv = tgt[c] * damp + cav * (1 - damp);
         const d = Math.abs(nv - tgt[c]);
         if (d > maxDelta) maxDelta = d;
         tgt[c] = nv < 1e-9 ? 1e-9 : nv > 1 - 1e-9 ? 1 - 1e-9 : nv;
@@ -2451,6 +2457,7 @@ function bpMarginals(P, opsBudget) {
   }
   const marg = new Float64Array(N);
   for (let i = 0; i < N; i++) {
+    if (fixed && fixed[i] >= 0) { marg[i] = fixed[i]; continue; }
     const a = msgR[i] * msgC[i], b = (1 - msgR[i]) * (1 - msgC[i]);
     marg[i] = a / (a + b);
   }
@@ -2501,22 +2508,31 @@ function cloneCDCL(t) {
   cd.minCap = 1000000; cd.minSteps = 1000000; cd.laMergeCap = 6; cd.cellOnly = false; cd.bumpLearntOnly = false;
   return cd;
 }
-function solveBigBP(P, propCap) {
-  const bp = bpMarginals(P, K('bpOpsBudget', 500000000));
+function solveBigBPAttempt(P, bp, propCap, resume, cfgName) {
   if (!bp) return { grid: null, props: 0, ops: 0 };
   const marg = bp.marg;
   const N = P.W * P.H;
   const pol = (i) => Math.abs(marg[i] - 0.5);
-  const cfg = { ...CFG.N };
-  const tauBands = [0.495, 0.45, 0.4, 0.35, 0.3];
-  let band = 0;
-  const dropped = new Set();
-  const assumpVal = new Int8Array(N);
-  for (let i = 0; i < N; i++) assumpVal[i] = marg[i] >= 0.5 ? 1 : 0;
+  const cfg = { ...(CFG[cfgName] || CFG.N) };
+  const tauBands = K('bpTauBands', [0.495, 0.45, 0.4, 0.35, 0.3]);
+  let band = resume ? resume.band : 0;
+  const dropped = resume ? resume.dropped : new Set();
+  const flipped = resume ? resume.flipped : new Set();
+  const assumpVal = resume ? resume.assumpVal : new Int8Array(N);
+  if (!resume) for (let i = 0; i < N; i++) assumpVal[i] = bp.assump ? bp.assump[i] : (marg[i] >= 0.5 ? 1 : 0);
   let totProps = 0;
+  let lastCoreSize = resume ? resume.lastCoreSize : 0;
   const tmpl = makeCDCLFor(P, cfg);
   const cellVar = tmpl.cellVar;
-  for (let iter = 0; iter < 40; iter++) {
+  if (K('bpActSeed', 0)) {
+    const mode = K('bpActSeed', 0);
+    for (let i = 0; i < N; i++) {
+      const p = pol(i) * 2;
+      tmpl.cd.activity[cellVar[i]] = (mode === 'pol' ? p : 1 - p) * 10;
+    }
+    for (let i = (tmpl.cd.nVars >> 1) - 1; i >= 0; i--) tmpl.cd.heapDown(i);
+  }
+  for (let iter = 0; iter < K('bpMaxIter', 150); iter++) {
     if (totProps >= propCap) break;
     const units = [];
     for (let i = 0; i < N; i++) if (pol(i) >= tauBands[band] && !dropped.has(i)) units.push(i);
@@ -2534,6 +2550,7 @@ function solveBigBP(P, propCap) {
       return { grid: verifyGrid(P, grid) ? grid : null, props: totProps, ops: bp.ops };
     }
     cd.dispose();
+    if (K('bpDebug', 0)) console.log(`    iter${iter} band=${band} units=${units.length} r=${r} tot=${(totProps / 1e6).toFixed(2)}M dropped=${dropped.size} flipped=${flipped.size}`);
     if (r === 'budget') {
       if (band < tauBands.length - 1) { band++; continue; }
       break;
@@ -2566,12 +2583,61 @@ function solveBigBP(P, propCap) {
     const core = learntLits ? bpExpandCore(cd2, learntLits, assumpVarSet, varToCell) : [];
     cd2.dispose();
     if (!core.length) break;
+    lastCoreSize = core.length;
     core.sort((a, b) => pol(a) - pol(b) || a - b);
-    const dropN = Math.max(1, Math.ceil(core.length / 2));
-    for (let i = 0; i < dropN; i++) dropped.add(core[i]);
+    const dropN = Math.max(1, Math.ceil(core.length * K('bpDropFrac', 0.5)));
+    for (let i = 0; i < dropN; i++) {
+      const ci = core[i];
+      if (K('bpFlip', 0) && !flipped.has(ci)) { flipped.add(ci); assumpVal[ci] ^= 1; }
+      else dropped.add(ci);
+    }
   }
   tmpl.cd.dispose();
-  return { grid: null, props: totProps, ops: bp.ops };
+  let uncertain = 0;
+  for (let i = 0; i < N; i++) if (pol(i) < 0.4) uncertain++;
+  return { grid: null, props: totProps, ops: bp.ops, state: { marg, band, dropped, flipped, assumpVal, lastCoreSize, uncertain, assump: bp.assump } };
+}
+function bpDecimate(P, rounds, damp, order, stages) {
+  const N = P.W * P.H;
+  const fixed = new Int8Array(N).fill(-1);
+  let marg = null, ops = 0, fixedCount = 0;
+  for (let stage = 0; stage < stages; stage++) {
+    const bp = bpMarginals(P, K('bpOpsBudget', 500000000), rounds, damp, order, fixed);
+    if (!bp) return null;
+    marg = bp.marg; ops += bp.ops;
+    const cand = [];
+    for (let i = 0; i < N; i++) if (fixed[i] < 0) cand.push(i);
+    cand.sort((a, b) => Math.abs(marg[b] - 0.5) - Math.abs(marg[a] - 0.5) || a - b);
+    const nFix = stage === stages - 1 ? cand.length : Math.max(1, Math.floor(cand.length * K('bpDecimFrac', 0.25)));
+    for (let q = 0; q < nFix; q++) { const i = cand[q]; fixed[i] = marg[i] >= 0.5 ? 1 : 0; fixedCount++; }
+    if (fixedCount >= N) break;
+  }
+  const assump = new Int8Array(N);
+  for (let i = 0; i < N; i++) assump[i] = fixed[i] >= 0 ? fixed[i] : (marg[i] >= 0.5 ? 1 : 0);
+  return { marg, ops, assump };
+}
+function solveBigBP(P, propCap, resume) {
+  const variants = K('bpVariants', [[60, 0.3, 0], [100, 0.3, 0], [40, 0.3, 1], [150, 0.15, 0], [80, 0.5, 2]]);
+  const variantStates = resume && resume.variantStates ? resume.variantStates : [];
+  let totProps = 0, totOps = 0;
+  let uncertain = resume ? resume.uncertain : 0, lastCoreSize = resume ? resume.lastCoreSize : 0;
+  for (let vi = 0; vi < variants.length; vi++) {
+    if (totProps >= propCap) break;
+    const v = variants[vi];
+    const st = variantStates[vi];
+    const bp = st && st.marg ? { marg: st.marg, ops: 0, assump: st.assump } : (v[4] ? bpDecimate(P, v[0], v[1], v[2], v[4]) : bpMarginals(P, K('bpOpsBudget', 500000000), v[0], v[1], v[2]));
+    if (!bp) continue;
+    const cap = Math.min(K('bpVariantCap', 12000000), propCap - totProps);
+    if (cap < 500000) break;
+    const res = solveBigBPAttempt(P, bp, cap, st, v[3]);
+    totProps += res.props; totOps += res.ops;
+    if (res.grid) return { grid: res.grid, props: totProps, ops: totOps };
+    if (res.state) {
+      variantStates[vi] = res.state;
+      if (vi === 0) { uncertain = res.state.uncertain; lastCoreSize = res.state.lastCoreSize; }
+    }
+  }
+  return { grid: null, props: totProps, ops: totOps, state: { variantStates, uncertain, lastCoreSize } };
 }
 function solveBigsV7(bigs, results, ctx) {
   const BIG_BUDGET = PROP_BUDGET - (ctx.smallReserve ?? K('smallReserve', 4000000));
@@ -2581,20 +2647,30 @@ function solveBigsV7(bigs, results, ctx) {
   // BP phase: belief propagation + core repair cracks most bigs cheaply;
   // unsolved bigs fall through to the v5 portfolio below.
   if (K('bpPhase', 1)) {
-    for (const { id, P } of bigs) {
-      const bpCap = Math.min(K('bpPropCap', 9000000), BIG_BUDGET - ctx.satProps - Math.min(K('bpReserve', 15000000), Math.floor(BIG_BUDGET * 0.25)));
-      if (bpCap < 1000000) break;
-      const bpRes = solveBigBP(P, bpCap);
-      ctx.satProps += bpRes.props;
-      ctx.bpOps = (ctx.bpOps || 0) + bpRes.ops;
-      if (bpRes.grid) {
-        bigState.set(id, {
-          pool: newPool(), cd: null, cellVar: null,
-          props: bpRes.props, confs: 0, trail: 0, decPerConf: 0, bite: 0, nVars: 0,
-          mtFrac: 1, solved: true, grid: bpRes.grid, log: [{ cfg: 'BP', props: bpRes.props, r: 'sat' }],
-          first: 'BP', ranked: ['BP'], score: 1e9, promising: true, mainEndConfs: 0, mainEndProps: bpRes.props, mainMtFrac: 1,
-        });
-        evictCNF(P);
+    const bpDone = (id, P, bpRes) => {
+      bigState.set(id, {
+        pool: newPool(), cd: null, cellVar: null,
+        props: bpRes.props, confs: 0, trail: 0, decPerConf: 0, bite: 0, nVars: 0,
+        mtFrac: 1, solved: true, grid: bpRes.grid, log: [{ cfg: 'BP', props: bpRes.props, r: 'sat' }],
+        first: 'BP', ranked: ['BP'], score: 1e9, promising: true, mainEndConfs: 0, mainEndProps: bpRes.props, mainMtFrac: 1,
+      });
+      evictCNF(P);
+    };
+    const passCaps = K('bpPassCaps', [10000000, 40000000]);
+    const bpStates = new Map();
+    for (let pass = 0; pass < passCaps.length; pass++) {
+      const last = pass === passCaps.length - 1;
+      const order = bigs.filter(({ id }) => !bigState.has(id)).map(({ id, P }) => ({ id, P, st: bpStates.get(id) }));
+      if (pass > 0) order.sort((a, b) => ((a.st ? a.st.uncertain : 1e9) - (b.st ? b.st.uncertain : 1e9)) || ((a.st ? a.st.lastCoreSize : 1e9) - (b.st ? b.st.lastCoreSize : 1e9)));
+      for (const { id, P, st } of order) {
+        const reserve = last ? K('bpFallbackReserve', 12000000) : Math.min(K('bpReserve', 15000000), Math.floor(BIG_BUDGET * 0.25));
+        const bpCap = Math.min(passCaps[pass], BIG_BUDGET - ctx.satProps - reserve);
+        if (bpCap < 1000000) break;
+        const bpRes = solveBigBP(P, bpCap, st);
+        ctx.satProps += bpRes.props;
+        ctx.bpOps = (ctx.bpOps || 0) + bpRes.ops;
+        if (bpRes.grid) { bpDone(id, P, { ...bpRes, props: (st ? st.spentProps : 0) + bpRes.props }); bpStates.delete(id); }
+        else if (bpRes.state) { bpRes.state.spentProps = (st ? st.spentProps : 0) + bpRes.props; bpStates.set(id, bpRes.state); }
       }
     }
   }
@@ -2868,7 +2944,7 @@ function solveSet(instances) {
     results.set(id, { solved: r.solved, grid: r.solved ? r.grid : prev.grid });
   }
   const hardSmalls = smalls.some(({ id }) => !results.get(id).solved);
-  const ctx = { satProps, smallReserve: hardSmalls ? K('hardSmallReserve', 75000000) : K('smallReserve', 4000000) };
+  const ctx = { satProps, smallReserve: hardSmalls ? K('hardSmallReserve', 30000000) : K('smallReserve', 4000000) };
   const { bigOrder, bigState } = solveBigs(bigs, results, ctx);
   satProps = ctx.satProps;
   // SAT fallback for v1-failed smalls with leftover budget: dpc-probe picks
