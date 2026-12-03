@@ -2139,6 +2139,8 @@ class CDCL {
     let lbdQHead = ss.lbdQHead, lbdQSize = ss.lbdQSize, lbdQSum = ss.lbdQSum, lbdGlobalSum = ss.lbdGlobalSum, lbdGlobalN = ss.lbdGlobalN;
     const saveSS = () => { ss.nextProbe = nextProbe; ss.nextVivify = nextVivify; ss.nextReduce = nextReduce; ss.lastLa = lastLa; ss.lbdQHead = lbdQHead; ss.lbdQSize = lbdQSize; ss.lbdQSum = lbdQSum; ss.lbdGlobalSum = lbdGlobalSum; ss.lbdGlobalN = lbdGlobalN; };
     const stallConf = opts.stallConf || 0, maxProps = opts.maxProps || 0;
+    const decideOrder = opts.decideOrder || this.decideOrder || null;
+    let doPtr = 0;
     const laProbeOn = !!opts.laProbe, laMaxLevel = opts.laMaxLevel ?? 16, laEvery = opts.laEvery ?? 40;
     const laM = opts.laM ?? 24, laBudget = opts.laBudget ?? 300000, laDecide = opts.laDecide !== false, laDecideMaxLevel = opts.laDecideMaxLevel ?? 999;
     const vivifyOn = !!opts.vivify, vivifyBudget = opts.vivifyBudget || 2000000, vivifyEvery = opts.vivifyEvery || 8000;
@@ -2237,7 +2239,13 @@ class CDCL {
           this.trail[this.trailLen++] = decLit;
           continue;
         }
-        let v = this.pickVar();
+        let v = -1;
+        if (decideOrder) {
+          if (this.trailLim.length === 0) doPtr = 0;
+          while (doPtr < decideOrder.length && this.assigns[decideOrder[doPtr]] !== UNDEF) doPtr++;
+          if (doPtr < decideOrder.length) v = decideOrder[doPtr];
+        }
+        if (v === -1) v = this.pickVar();
         if (v === -1) {
           if (this.trailLen >= this.nVars) { saveSS(); return 'sat'; }
           for (let i = 0; i < this.nVars; i++) if (this.assigns[i] === UNDEF) { v = i; break; }
@@ -2305,8 +2313,26 @@ function makeCDCLFor(P, opts = {}) {
       initPhase[cellVar[y * P.W + x]] = (rm[y][x] + cm[x][y]) >= t ? 1 : 0;
     }
   }
-  const cdOpts = { initPhase, cellVars: cellVar, probeOrder, keepLbd: opts.keepLbd, chb: opts.chb, varDecay: opts.varDecay, actSeed: opts.actSeed };
+  if (opts.phaseVars) initPhase.set(opts.phaseVars);
+  const cdOpts = { initPhase, cellVars: cellVar, probeOrder, keepLbd: opts.keepLbd, chb: opts.chb, varDecay: opts.varDecay, actSeed: opts.actSeed, targetPhase: opts.targetPhase };
   const cd = new CDCL(cnf, cdOpts);
+  if (opts.bpMarg) {
+    const marg = opts.bpMarg;
+    for (let i = 0; i < P.W * P.H; i++) cd.phase[cellVar[i]] = marg[i] >= 0.5 ? 1 : 0;
+    if (opts.bpOrder) {
+      const cells = [];
+      for (let i = 0; i < P.W * P.H; i++) if (Math.abs(marg[i] - 0.5) < 0.45) cells.push(i);
+      cells.sort((a, b) => Math.abs(marg[a] - 0.5) - Math.abs(marg[b] - 0.5) || a - b);
+      cd.decideOrder = Int32Array.from(cells.map((i) => cellVar[i]));
+    }
+    if (opts.bpAct) {
+      for (let i = 0; i < P.W * P.H; i++) {
+        const p = Math.abs(marg[i] - 0.5) * 2;
+        cd.activity[cellVar[i]] = (opts.bpAct === 'pol' ? p : 1 - p) * 10;
+      }
+      for (let i = (cd.nVars >> 1) - 1; i >= 0; i--) cd.heapDown(i);
+    }
+  }
   return { cd, cellVar };
 }
 
@@ -2318,8 +2344,8 @@ const CFG = {
   C: { probe: true, probeEvery: 4000, reduceEvery: 4000, keepLbd: 4 },
   D: { probe: true, laProbe: true, vivify: true },
 };
-const PROP_BUDGET = K('propBudget', 112000000);
-const PER_BIG_PROPS = K('perBigProps', 150000000);
+const PROP_BUDGET = K('propBudget', 210000000);
+const PER_BIG_PROPS = K('perBigProps', 115000000);
 const V1_TOTAL_BUDGET = 2200000;
 
 function gridFromCD(cd, cellVar, P) {
@@ -2416,10 +2442,12 @@ function bpLineMarginals(clue, w, out) {
   }
   return true;
 }
-function bpMarginals(P, opsBudget, roundsOpt, dampOpt, orderOpt, fixed) {
+function bpMarginals(P, opsBudget, roundsOpt, dampOpt, orderOpt, fixed, reinfOpt) {
   const W = P.W, H = P.H, N = W * H;
   const msgR = new Float64Array(N).fill(0.5), msgC = new Float64Array(N).fill(0.5);
   const w = new Float64Array(70), m = new Float64Array(70);
+  const reinf = reinfOpt || 0;
+  const bias = reinf ? new Float64Array(N) : null;
   let ops = 0;
   const lineOps = (clue, n) => n * (clue.length + 1) * 4;
   const rounds = roundsOpt !== undefined ? roundsOpt : K('bpRounds', 60);
@@ -2437,7 +2465,11 @@ function bpMarginals(P, opsBudget, roundsOpt, dampOpt, orderOpt, fixed) {
       for (let i = 0; i < n; i++) {
         const c = isRow ? li * W + i : i * W + (li - H);
         if (fixed && fixed[c] >= 0) { w[i] = fixed[c] ? 1 - 1e-9 : 1e-9; continue; }
-        const v = isRow ? msgC[c] : msgR[c];
+        let v = isRow ? msgC[c] : msgR[c];
+        if (bias && bias[c] !== 0) {
+          const odds = (v / (1 - v)) * Math.exp(bias[c]);
+          v = odds / (1 + odds);
+        }
         w[i] = v < 1e-9 ? 1e-9 : v > 1 - 1e-9 ? 1 - 1e-9 : v;
       }
       if (!bpLineMarginals(clue, w.subarray(0, n), m)) return null;
@@ -2453,7 +2485,16 @@ function bpMarginals(P, opsBudget, roundsOpt, dampOpt, orderOpt, fixed) {
         tgt[c] = nv < 1e-9 ? 1e-9 : nv > 1 - 1e-9 ? 1 - 1e-9 : nv;
       }
     }
-    if (maxDelta < 1e-7 || ops > opsBudget) break;
+    if (bias) {
+      for (let i = 0; i < N; i++) {
+        if (fixed && fixed[i] >= 0) continue;
+        const a = msgR[i] * msgC[i], b = (1 - msgR[i]) * (1 - msgC[i]);
+        const mi = a / (a + b);
+        bias[i] += reinf * (2 * mi - 1);
+        if (bias[i] > 12) bias[i] = 12; else if (bias[i] < -12) bias[i] = -12;
+      }
+    }
+    if ((maxDelta < 1e-7 && !bias) || ops > opsBudget) break;
   }
   const marg = new Float64Array(N);
   for (let i = 0; i < N; i++) {
@@ -2585,7 +2626,7 @@ function solveBigBPAttempt(P, bp, propCap, resume, cfgName) {
     if (!core.length) break;
     lastCoreSize = core.length;
     core.sort((a, b) => pol(a) - pol(b) || a - b);
-    const dropN = Math.max(1, Math.ceil(core.length * K('bpDropFrac', 0.5)));
+    const dropN = K('bpDropN', 0) > 0 ? Math.min(K('bpDropN', 0), core.length) : Math.max(1, Math.ceil(core.length * K('bpDropFrac', 0.5)));
     for (let i = 0; i < dropN; i++) {
       const ci = core[i];
       if (K('bpFlip', 0) && !flipped.has(ci)) { flipped.add(ci); assumpVal[ci] ^= 1; }
@@ -2623,10 +2664,12 @@ function solveBigBP(P, propCap, resume) {
   let uncertain = resume ? resume.uncertain : 0, lastCoreSize = resume ? resume.lastCoreSize : 0;
   for (let vi = 0; vi < variants.length; vi++) {
     if (totProps >= propCap) break;
+    if (totOps > K('bpSolveOpsCap', 120000000)) break;
     const v = variants[vi];
     const st = variantStates[vi];
     const bp = st && st.marg ? { marg: st.marg, ops: 0, assump: st.assump } : (v[4] ? bpDecimate(P, v[0], v[1], v[2], v[4]) : bpMarginals(P, K('bpOpsBudget', 500000000), v[0], v[1], v[2]));
     if (!bp) continue;
+    totOps += bp.ops || 0;
     const cap = Math.min(K('bpVariantCap', 12000000), propCap - totProps);
     if (cap < 500000) break;
     const res = solveBigBPAttempt(P, bp, cap, st, v[3]);
@@ -2639,6 +2682,186 @@ function solveBigBP(P, propCap, resume) {
   }
   return { grid: null, props: totProps, ops: totOps, state: { variantStates, uncertain, lastCoreSize } };
 }
+// ---- round-8 merge: BP decimation + BP-guided DFS levers (from the parallel
+// round-7 candidate, builder bf513fd0; proven to crack set3 i010 + set6 i009) ----
+// Fixed-aware BP with warm start for decimation rounds.
+function bpMarginals2(P, fixed, damp, rounds, opsBudget, init) {
+  const W = P.W, H = P.H, N = W * H;
+  const msgR = init ? Float64Array.from(init.msgR) : new Float64Array(N).fill(0.5);
+  const msgC = init ? Float64Array.from(init.msgC) : new Float64Array(N).fill(0.5);
+  for (let i = 0; i < N; i++) if (fixed[i] >= 0) { msgR[i] = fixed[i]; msgC[i] = fixed[i]; }
+  const w = new Float64Array(70), m = new Float64Array(70);
+  let ops = 0;
+  const lineOps = (clue, n) => n * (clue.length + 1) * 4;
+  for (let round = 0; round < rounds; round++) {
+    let maxDelta = 0;
+    for (let li = 0; li < H + W; li++) {
+      const isRow = li < H;
+      const clue = isRow ? P.rows[li] : P.cols[li - H];
+      const n = isRow ? W : H;
+      ops += lineOps(clue, n);
+      if (ops > opsBudget) break;
+      for (let i = 0; i < n; i++) {
+        const c = isRow ? li * W + i : i * W + (li - H);
+        const v = isRow ? msgC[c] : msgR[c];
+        w[i] = v < 1e-9 ? 1e-9 : v > 1 - 1e-9 ? 1 - 1e-9 : v;
+      }
+      if (!bpLineMarginals(clue, w.subarray(0, n), m)) return null;
+      for (let i = 0; i < n; i++) {
+        const c = isRow ? li * W + i : i * W + (li - H);
+        if (fixed[c] >= 0) continue;
+        const a1 = m[i] / w[i], a0 = (1 - m[i]) / (1 - w[i]);
+        const cav = a1 / (a1 + a0);
+        const tgt = isRow ? msgR : msgC;
+        const nv = tgt[c] * damp + cav * (1 - damp);
+        const d = Math.abs(nv - tgt[c]);
+        if (d > maxDelta) maxDelta = d;
+        tgt[c] = nv < 1e-9 ? 1e-9 : nv > 1 - 1e-9 ? 1 - 1e-9 : nv;
+      }
+    }
+    if (maxDelta < 1e-7 || ops > opsBudget) break;
+  }
+  const marg = new Float64Array(N);
+  for (let i = 0; i < N; i++) {
+    if (fixed[i] >= 0) { marg[i] = fixed[i]; continue; }
+    const a = msgR[i] * msgC[i], b = (1 - msgR[i]) * (1 - msgC[i]);
+    marg[i] = a / (a + b);
+  }
+  return { marg, ops, msgR, msgC };
+}
+// BP decimation: repeatedly fix the most polarized batch of cells, re-run BP
+// warm-started; once >=55% fixed, hand the fixed set to CDCL. On BP/CDCL
+// contradiction, unfix the least-polarized quarter of fixed cells and ban them.
+function solveBigBPDec(P, propCap, damp, opsCap = 150000000) {
+  const N = P.W * P.H;
+  const fixed = new Int8Array(N).fill(-1);
+  const fixPol = new Float64Array(N);
+  const banned = new Set();
+  let totProps = 0, totOps = 0, lastMarg = null;
+  let backtracks = 0;
+  const cfg = { ...CFG.N };
+  let tmpl = null;
+  const finish = (grid) => {
+    if (tmpl) tmpl.cd.dispose();
+    return { grid: grid && verifyGrid(P, grid) ? grid : null, props: totProps, ops: totOps, marg: lastMarg };
+  };
+  for (let round = 0; round < 40; round++) {
+    if (totOps > opsCap) break;
+    const bp = bpMarginals2(P, fixed, damp, 40, Math.max(1000000, opsCap - totOps));
+    if (!bp) {
+      if (++backtracks > 24) break;
+      let worst = -1, worstPol = 2;
+      for (let i = 0; i < N; i++) if (fixed[i] >= 0 && fixPol[i] < worstPol) { worstPol = fixPol[i]; worst = i; }
+      if (worst < 0) break;
+      fixed[worst] = -1;
+      banned.add(worst);
+      continue;
+    }
+    totOps += bp.ops;
+    lastMarg = bp.marg;
+    const marg = bp.marg;
+    let nFixed = 0;
+    for (let i = 0; i < N; i++) if (fixed[i] >= 0) nFixed++;
+    if (nFixed >= N * 0.55 && totProps < propCap) {
+      if (!tmpl) tmpl = makeCDCLFor(P, cfg);
+      const cellVar = tmpl.cellVar;
+      const cd = cloneCDCL(tmpl.cd);
+      for (let i = 0; i < N; i++) cd.phase[cellVar[i]] = marg[i] >= 0.5 ? 1 : 0;
+      let confl = false;
+      for (let i = 0; i < N; i++) if (fixed[i] >= 0) {
+        if (!cd.enqueue((cellVar[i] << 1) | (fixed[i] === 1 ? 0 : 1))) confl = true;
+      }
+      if (!confl && cd.propagate() !== -1) confl = true;
+      let r = 'unsat';
+      if (!confl) r = cd.search(400000, { ...cfg, maxProps: Math.min(3000000, propCap - totProps) });
+      totProps += cd.propagations;
+      if (r === 'sat') {
+        const grid = gridFromCD(cd, cellVar, P);
+        cd.dispose();
+        return finish(grid);
+      }
+      cd.dispose();
+      if (r === 'unsat') {
+        if (++backtracks > 24) break;
+        const fx = [];
+        for (let i = 0; i < N; i++) if (fixed[i] >= 0) fx.push(i);
+        fx.sort((a, b) => fixPol[a] - fixPol[b] || a - b);
+        const dropN = Math.max(1, Math.ceil(fx.length / 4));
+        for (let i = 0; i < dropN; i++) { fixed[fx[i]] = -1; banned.add(fx[i]); }
+        continue;
+      }
+    }
+    if (nFixed >= N) {
+      const grid = new Int8Array(N);
+      for (let i = 0; i < N; i++) grid[i] = fixed[i] === 1 ? 1 : 2;
+      return finish(grid);
+    }
+    const free = [];
+    for (let i = 0; i < N; i++) if (fixed[i] < 0 && !banned.has(i)) free.push(i);
+    if (!free.length) break;
+    free.sort((a, b) => Math.abs(marg[b] - 0.5) - Math.abs(marg[a] - 0.5) || a - b);
+    let batch = free.filter((i) => Math.abs(marg[i] - 0.5) >= 0.49);
+    const minBatch = Math.max(8, Math.floor(free.length * 0.04));
+    if (batch.length < minBatch) batch = free.slice(0, minBatch);
+    if (batch.length > Math.max(64, Math.floor(free.length * 0.35))) batch = batch.slice(0, Math.max(64, Math.floor(free.length * 0.35)));
+    for (const i of batch) { fixed[i] = marg[i] >= 0.5 ? 1 : 0; fixPol[i] = Math.abs(marg[i] - 0.5); }
+  }
+  return finish(null);
+}
+// BP-guided DFS over the v1 line engine: probe + strong branching ordered by
+// BP marginals, with warm BP refresh every 12 depth levels.
+function solveBigBPDFS(P, workBudget, initMarg) {
+  const N = P.W * P.H;
+  let marg = initMarg || null, totOps = 0;
+  if (!marg) {
+    const bp = bpMarginals(P, K('bpOpsBudget', 500000000));
+    if (!bp) return { grid: null, work: 0, ops: 0, marg: null };
+    marg = bp.marg; totOps += bp.ops;
+  }
+  const st = makeState(P);
+  const fixed = new Int8Array(N);
+  let warm = null;
+  const search = (grid, depth) => {
+    if (st.work > workBudget) { st.out = true; return null; }
+    const pr = probe(P, st, grid, workBudget, depth <= 2 ? 120 : 40);
+    if (pr === 'solved') return grid;
+    if (pr === 'contradiction' || st.out) return null;
+    if (depth > 0 && depth % 12 === 0) {
+      for (let i = 0; i < N; i++) fixed[i] = grid[i] === U ? -1 : grid[i] === F ? 1 : 0;
+      const bp2 = bpMarginals2(P, fixed, 0.3, warm ? 14 : 32, 10000000, warm);
+      if (bp2) { marg = bp2.marg; totOps += bp2.ops; warm = bp2; }
+    }
+    const cand = [];
+    for (let i = 0; i < N; i++) if (grid[i] === U) cand.push(i);
+    if (!cand.length) return null;
+    cand.sort((a, b) => Math.abs(marg[b] - 0.5) - Math.abs(marg[a] - 0.5) || a - b);
+    const base = unknownsOf(grid);
+    let bestScore = -1, bestFirst = null, bestAlt = null, bestFirstOk = false, bestAltOk = false;
+    for (const i of cand.slice(0, 6)) {
+      const cy = Math.floor(i / P.W), cx = i % P.W;
+      const cf = grid.slice(); cf[i] = F;
+      const okF = propagate(P, st, cf, workBudget, [cy], [cx]);
+      const ce = grid.slice(); ce[i] = E;
+      const okE = propagate(P, st, ce, workBudget, [cy], [cx]);
+      if (st.out) return null;
+      if (!okF && !okE) return null;
+      const score = Math.min(okF ? base - unknownsOf(cf) : base + 1, okE ? base - unknownsOf(ce) : base + 1);
+      if (score > bestScore) {
+        bestScore = score;
+        const firstIsF = marg[i] >= 0.5;
+        bestFirst = firstIsF ? cf : ce;
+        bestAlt = firstIsF ? ce : cf;
+        bestFirstOk = firstIsF ? okF : okE;
+        bestAltOk = firstIsF ? okE : okF;
+      }
+    }
+    if (bestFirstOk) { const s = search(bestFirst, depth + 1); if (s) return s; if (st.out) return null; }
+    if (bestAltOk) { const s = search(bestAlt, depth + 1); if (s) return s; }
+    return null;
+  };
+  const sol = search(new Int8Array(N), 0);
+  return { grid: sol && verifyGrid(P, sol) ? sol : null, work: st.work, ops: totOps, marg };
+}
 function solveBigsV7(bigs, results, ctx) {
   const BIG_BUDGET = PROP_BUDGET - (ctx.smallReserve ?? K('smallReserve', 4000000));
   const stallConf = K('stallConf', 12000);
@@ -2646,6 +2869,7 @@ function solveBigsV7(bigs, results, ctx) {
   const bigState = new Map();
   // BP phase: belief propagation + core repair cracks most bigs cheaply;
   // unsolved bigs fall through to the v5 portfolio below.
+  const bpStates = new Map();
   if (K('bpPhase', 1)) {
     const bpDone = (id, P, bpRes) => {
       bigState.set(id, {
@@ -2656,14 +2880,13 @@ function solveBigsV7(bigs, results, ctx) {
       });
       evictCNF(P);
     };
-    const passCaps = K('bpPassCaps', [10000000, 40000000]);
-    const bpStates = new Map();
+    const passCaps = K('bpPassCaps', [10000000, 14000000]);
     for (let pass = 0; pass < passCaps.length; pass++) {
       const last = pass === passCaps.length - 1;
       const order = bigs.filter(({ id }) => !bigState.has(id)).map(({ id, P }) => ({ id, P, st: bpStates.get(id) }));
       if (pass > 0) order.sort((a, b) => ((a.st ? a.st.uncertain : 1e9) - (b.st ? b.st.uncertain : 1e9)) || ((a.st ? a.st.lastCoreSize : 1e9) - (b.st ? b.st.lastCoreSize : 1e9)));
       for (const { id, P, st } of order) {
-        const reserve = last ? K('bpFallbackReserve', 12000000) : Math.min(K('bpReserve', 15000000), Math.floor(BIG_BUDGET * 0.25));
+        const reserve = last ? K('bpFallbackReserve', 12000000) + K('bpRescueReserve', 70000000) : Math.min(K('bpReserve', 15000000), Math.floor(BIG_BUDGET * 0.25));
         const bpCap = Math.min(passCaps[pass], BIG_BUDGET - ctx.satProps - reserve);
         if (bpCap < 1000000) break;
         const bpRes = solveBigBP(P, bpCap, st);
@@ -2684,12 +2907,13 @@ function solveBigsV7(bigs, results, ctx) {
     const first = dpc >= bands[0] ? 'A' : dpc >= bands[1] ? 'N' : 'L4';
     const st = {
       pool: newPool(), cd: null, cellVar: null,
-      props: cd.propagations, confs: cd.conflicts,
+      props: cd.propagations + (bpStates.get(id) ? bpStates.get(id).spentProps || 0 : 0), confs: cd.conflicts,
       trail: cd.trailLen, decPerConf: dpc, bite: cd.lvl0Max, nVars: cd.nVars,
       mtFrac: cd.maxTrail / cd.nVars,
       solved: false, grid: null, log: [],
       first, ranked: [first, ...['A', 'N', 'L4'].filter((c) => c !== first)],
     };
+    st.bpUncFrac = bpStates.get(id) ? (bpStates.get(id).uncertain || 0) / (P.W * P.H) : 0;
     st.score = st.bite + 30000 * st.mtFrac;
     st.promising = st.score >= K('scoreThresh', 14000);
     st.mainEndConfs = cd.conflicts; st.mainEndProps = cd.propagations;
@@ -2851,8 +3075,9 @@ function solveBigsV7(bigs, results, ctx) {
       cd.search(st.deepen1EndConfs ?? st.mainEndConfs, { ...CFG[st.first], stallConf, maxProps: st.deepen1EndProps ?? st.mainEndProps });
       ctx.satProps += cd.propagations - pb; st.props += cd.propagations - pb;
     }
-    const rankCaps = K('deepenRankCaps', [40000000, 20000000, 10000000, 5000000]);
-    const cap = Math.min(rankCaps[Math.min(i, rankCaps.length - 1)], PER_BIG_PROPS - st.props, BIG_BUDGET - ctx.satProps);
+    const rankCaps = K('deepenRankCaps', [25000000, 15000000, 10000000, 5000000]);
+    let cap = Math.min(rankCaps[Math.min(i, rankCaps.length - 1)], PER_BIG_PROPS - st.props, BIG_BUDGET - ctx.satProps - K('rescueReserve', 70000000));
+    if ((st.bpUncFrac || 0) > K('deepen2UncThresh', 0.12)) cap = Math.min(cap, K('deepen2UncCap', 8000000)); // BP-hopeless: deepen2 rarely cracks, save wall
     deepenRun(P, st, cap, 'deepen2:');
     if (st.cd) { st.cd.exportToPool(st.pool, 6); st.cd.dispose(); st.cd = null; }
   }
@@ -2865,7 +3090,7 @@ function solveBigsV7(bigs, results, ctx) {
   const mid = bigOrder.filter((b) => { const s = bigState.get(b.id); return !s.solved && s.score >= K('midThresh', 10000); });
   for (const { id, P } of mid) {
     const st = bigState.get(id);
-    const cap = Math.min(K('midProps', 70000000), PER_BIG_PROPS - st.props, BIG_BUDGET - ctx.satProps);
+    const cap = Math.min(K('midProps', 70000000), PER_BIG_PROPS - st.props, BIG_BUDGET - ctx.satProps - K('rescueReserve', 70000000));
     if (cap <= 0) break;
     runAtt(P, st, { cfg: st.first, conflicts: 200000 }, cap, true);
   }
@@ -2873,36 +3098,128 @@ function solveBigsV7(bigs, results, ctx) {
   for (const { id, P } of bigOrder) {
     const st = bigState.get(id);
     if (st.solved || st.score < K('midThresh', 10000)) continue;
-    const cap = Math.min(K('altProps', 45000000), PER_BIG_PROPS - st.props, BIG_BUDGET - ctx.satProps);
+    const cap = Math.min(K('altProps', 45000000), PER_BIG_PROPS - st.props, BIG_BUDGET - ctx.satProps - K('rescueReserve', 70000000));
     if (cap <= 0) break;
     runAtt(P, st, { cfg: st.ranked[1], conflicts: 140000 }, cap, true);
   }
-  // variants redistribution (hopeless capped at 2 attempts)
-  const variants = K('variants', [
-    { cfg: 'L4', extra: { phaseHash: 7 } },
-    { cfg: 'A', extra: { actSeed: 2 } },
-    { cfg: 'N', extra: { phaseHash: 13 } },
-    { cfg: 'B', extra: {} },
-    { cfg: 'L4', extra: { laDecideMaxLevel: 8 } },
-    { cfg: 'D', extra: {} },
-  ]);
-  let vi = 0, guard = 0;
-  while (ctx.satProps < BIG_BUDGET && guard++ < 40) {
-    const unsolved = bigOrder.filter((b) => !bigState.get(b.id).solved);
-    if (!unsolved.length) break;
-    let progressed = false;
-    for (const { id, P } of unsolved) {
+  // rescue phase (round 8 merge): leftover budget on unsolved bigs.
+  // Lever order from the parallel candidate (proven on set3 i010 / set6 i009):
+  // BP decimation (damp .55) -> BP-guided DFS -> decimation (damp .3) ->
+  // BP-guided DFS (bigger) -> rotating CDCL attempts with pool import.
+  // Bigs ordered by BP polarized fraction (most BP-confident first).
+  {
+    const rescueLeft = () => BIG_BUDGET - ctx.satProps;
+    const WORK_CHARGE = K('workCharge', 140); // props charged per v1 work unit
+    for (const { id, P } of bigOrder) {
       const st = bigState.get(id);
-      if (st.score < K('midThresh', 10000) && (st.variantAttempts || 0) >= 2) continue;
-      const cap = Math.min(K('redistProps', 0), PER_BIG_PROPS - st.props, BIG_BUDGET - ctx.satProps);
-      if (cap <= 0) continue;
-      const v = variants[vi++ % variants.length];
-      st.variantAttempts = (st.variantAttempts || 0) + 1;
-      runAtt(P, st, { cfg: v.cfg, conflicts: 120000, extra: v.extra }, cap, true);
-      progressed = true;
-      if (ctx.satProps >= BIG_BUDGET) break;
+      if (st.solved) continue;
+      st.bpState = bpStates.get(id) || null;
+      const bp = bpMarginals(P, K('bpOpsBudget', 500000000), 100, 0.3, 0);
+      if (bp) {
+        st.bpMarg = bp.marg;
+        ctx.bpOps = (ctx.bpOps || 0) + bp.ops;
+        let pol = 0;
+        for (let i = 0; i < bp.marg.length; i++) if (Math.abs(bp.marg[i] - 0.5) >= 0.495) pol++;
+        st.polFrac = pol / bp.marg.length;
+      } else st.polFrac = 0;
     }
-    if (!progressed) break;
+    const leverOrder = () => bigOrder.filter((b) => !bigState.get(b.id).solved)
+      .sort((a, b) => (bigState.get(b.id).polFrac || 0) - (bigState.get(a.id).polFrac || 0) || (a.id < b.id ? -1 : 1));
+    const rescueBPD = (P, st, damp, tag) => {
+      const left = rescueLeft();
+      if (left <= 0) return;
+      if (st.props > K('rescueCeil', 130000000)) return;
+      const opsLeft = K('bpOpsTotal', 260000000) - (ctx.bpdOps || 0);
+      if (opsLeft < 20000000) return;
+      const cap = Math.min(K('bpDecCap', 6500000), left);
+      const res = solveBigBPDec(P, cap, damp, Math.min(K('bpDecOpsCap', 80000000), opsLeft));
+      ctx.satProps += res.props; st.props += res.props;
+      ctx.bpdOps = (ctx.bpdOps || 0) + res.ops;
+      ctx.bpOps = (ctx.bpOps || 0) + res.ops;
+      if (res.marg) st.bpMarg = res.marg;
+      st.log.push({ cfg: tag, props: res.props, r: res.grid ? 'sat' : 'budget' });
+      if (res.grid) { st.grid = res.grid; st.solved = true; }
+    };
+    const rescueBPDFS = (P, st, workCapWanted, tag) => {
+      const left = rescueLeft();
+      const ceilLeft = K('rescueCeil', 130000000) - st.props;
+      const workCap = Math.min(workCapWanted, Math.floor(left / WORK_CHARGE), Math.floor(ceilLeft / WORK_CHARGE));
+      if (workCap <= 0) return;
+      const res = solveBigBPDFS(P, workCap, null);
+      const charge = res.work * WORK_CHARGE;
+      ctx.satProps += charge; st.props += charge;
+      ctx.bpOps = (ctx.bpOps || 0) + res.ops;
+      if (res.marg) st.bpMarg = res.marg;
+      st.log.push({ cfg: tag, props: charge, r: res.grid ? 'sat' : 'budget' });
+      if (res.grid) { st.grid = res.grid; st.solved = true; }
+    };
+    for (const { id, P } of leverOrder()) {
+      if (rescueLeft() < 500000) break;
+      rescueBPD(P, bigState.get(id), 0.55, 'BPDa');
+      evictCNF(P);
+    }
+    for (const { id, P } of leverOrder()) {
+      if (rescueLeft() < 500000) break;
+      rescueBPDFS(P, bigState.get(id), K('bpdfsWork', 420000), 'BPDFSa');
+      evictCNF(P);
+    }
+    for (const { id, P } of leverOrder()) {
+      if (rescueLeft() < 500000) break;
+      rescueBPD(P, bigState.get(id), 0.3, 'BPDb');
+      evictCNF(P);
+    }
+    for (const { id, P } of leverOrder()) {
+      if (rescueLeft() < 500000) break;
+      if ((ctx.bpOps || 0) > K('bpOpsCeil', 900000000)) break;
+      rescueBPDFS(P, bigState.get(id), K('bpdfsWork2', 450000), 'BPDFSb');
+      evictCNF(P);
+    }
+    // rotating CDCL attempts (BP-seeded / phase-diverse, pool import) +
+    // resumed BP-repair attempts, fair-share caps, until budget runs out
+    const rot = [
+      { cfg: 'N', extra: (st) => ({ bpMarg: st.bpMarg, bpAct: 'pol' }) },
+      { cfg: 'L4', extra: () => ({ phaseHash: 7 }) },
+      { cfg: 'B', extra: () => ({}) },
+      { cfg: 'N', extra: (st) => ({ bpMarg: st.bpMarg, bpAct: 'unc' }) },
+      { cfg: 'D', extra: () => ({}) },
+      { cfg: 'A', extra: () => ({ phaseHash: 13 }) },
+      { cfg: 'C', extra: () => ({}) },
+      { cfg: 'L4', extra: () => ({ laDecideMaxLevel: 8 }) },
+      { cfg: 'N', extra: () => ({ phaseHash: 29 }) },
+      { cfg: 'B', extra: (st) => ({ bpMarg: st.bpMarg, bpAct: 'pol' }) },
+    ];
+    let guard = 0;
+    while (rescueLeft() > 1000000 && guard++ < 300) {
+      const unsolved = leverOrder();
+      if (!unsolved.length) break;
+      let progressed = false;
+      for (const { id, P } of unsolved) {
+        const st = bigState.get(id);
+        if (st.solved) continue;
+        if ((st.polFrac || 0) < K('hopelessPol', 0.85) && st.props > K('hopelessProps', 50000000)) continue; // rotating CDCL never cracks these; save wall
+        const left = rescueLeft();
+        if (left <= 1000000) break;
+        const fair = Math.floor(left / unsolved.length);
+        const cap = Math.min(K('rescueCap', 12000000), PER_BIG_PROPS - st.props, Math.max(fair, 0), left);
+        if (cap < 1000000) continue;
+        const k = st.rescueK || 0;
+        st.rescueK = k + 1;
+        if (k % 3 === 2 && (ctx.bpOps || 0) <= K('bpOpsCeil', 900000000)) {
+          const bpRes = solveBigBP(P, cap, st.bpState || null);
+          ctx.satProps += bpRes.props; st.props += bpRes.props;
+          ctx.bpOps = (ctx.bpOps || 0) + bpRes.ops;
+          st.log.push({ cfg: 'BP-rescue', props: bpRes.props, r: bpRes.grid ? 'sat' : 'budget' });
+          if (bpRes.grid) { st.grid = bpRes.grid; st.solved = true; }
+          else if (bpRes.state) st.bpState = bpRes.state;
+        } else {
+          const v = rot[k % rot.length];
+          runAtt(P, st, { cfg: v.cfg, conflicts: 400000, extra: v.extra(st) }, cap, true);
+        }
+        evictCNF(P);
+        progressed = true;
+      }
+      if (!progressed) break;
+    }
   }
   for (const { id, P } of bigOrder) {
     const st = bigState.get(id);
@@ -2947,6 +3264,7 @@ function solveSet(instances) {
   const ctx = { satProps, smallReserve: hardSmalls ? K('hardSmallReserve', 30000000) : K('smallReserve', 4000000) };
   const { bigOrder, bigState } = solveBigs(bigs, results, ctx);
   satProps = ctx.satProps;
+  const bigsSatProps = satProps;
   // SAT fallback for v1-failed smalls with leftover budget: dpc-probe picks
   // the config; stall exit bounds waste on hopeless ones.
   const fbBands = K('bands', [3.4, 3.3]);
@@ -3003,7 +3321,7 @@ function solveSet(instances) {
     if (!r.grid) r.grid = new Int8Array(P.W * P.H).fill(E);
   }
   solveSet.lastStats = {
-    satProps, v1Spent,
+    satProps, v1Spent, bigsSatProps, smallsSatProps: satProps - bigsSatProps, bpOps: ctx.bpOps || 0, bpdOps: ctx.bpdOps || 0,
     bigs: bigOrder.map(({ id }) => {
       const st = bigState.get(id);
       return { id, trail: st.trail, decPerConf: +st.decPerConf.toFixed(2), first: st.first, solved: st.solved, props: st.props, confs: st.confs, log: st.log, probes: st.probes || null, ranked: st.ranked || null, bite: st.bite ?? null, score: Math.round(st.score), mtFrac: +(st.mtFrac||0).toFixed(3), mainMtFrac: +(st.mainMtFrac||0).toFixed(3), trailFrac: +(st.trailFrac||0).toFixed(3) };
