@@ -7,7 +7,6 @@ import { readFileSync, readdirSync, mkdirSync, writeFileSync, existsSync } from 
 import { join } from 'node:path';
 
 // Round-5 experiment knobs (env-driven for A/B; final values get hardcoded).
-const KNOBS = {};
 const K = (name, dflt) => dflt;
 
 const U = 0, F = 1, E = 2;
@@ -404,10 +403,91 @@ class CNF {
   }
 }
 
-function encodeLine(cnf, cells, clue) {
+function encodeLine(cnf, cells, clue, enc) {
   const L = cells.length, k = clue.length;
   const scr = new Int32Array(8);
   if (k === 0) { for (const c of cells) { scr[0] = lit(c, true); cnf.addFrom(scr, 1); } return; }
+  // placement-only encoding: block-start vars + order vars, no automaton.
+  if (enc && enc.includes('ponly')) {
+    const bigScr = new Int32Array(1024);
+    const addBig = (lits) => { for (let i = 0; i < lits.length; i++) bigScr[i] = lits[i]; cnf.addFrom(bigScr, lits.length); };
+    const addC2 = (a, b, c) => { let m = 0; if (a !== undefined) scr[m++] = a; if (b !== undefined) scr[m++] = b; if (c !== undefined) scr[m++] = c; cnf.addFrom(scr, m); };
+    // start bounds per block (1-indexed j)
+    const sMin = new Int32Array(k + 2), sMax = new Int32Array(k + 2);
+    for (let j = 1; j <= k; j++) {
+      let pre = 0; for (let t = 1; t < j; t++) pre += clue[t - 1] + 1;
+      let suf = 0; for (let t = j; t <= k; t++) suf += clue[t - 1] + 1;
+      sMin[j] = pre; sMax[j] = L - suf + 1;
+    }
+    // g[j][s] for s in (sMin[j], sMax[j]]: start(j) >= s. g[sMin]=CT, g[sMax+1]=CF.
+    const CT2 = -1, CF2 = -2;
+    const gBase = new Int32Array(k + 2);
+    for (let j = 1; j <= k; j++) { gBase[j] = cnf.nVars; cnf.nVars += Math.max(0, sMax[j] - sMin[j]); }
+    const G = (j, s) => {
+      if (s <= sMin[j]) return CT2;
+      if (s > sMax[j]) return CF2;
+      return gBase[j] + (s - sMin[j] - 1);
+    };
+    const GL = (j, s, neg) => {
+      const v = G(j, s);
+      if (v === CT2) return neg ? CF2 : CT2;
+      if (v === CF2) return neg ? CT2 : CF2;
+      return lit(v, neg);
+    };
+    const addG = (a, b, c) => {
+      if (a === CT2 || b === CT2 || c === CT2) return;
+      let m = 0;
+      if (a !== CF2 && a !== undefined) scr[m++] = a;
+      if (b !== CF2 && b !== undefined) scr[m++] = b;
+      if (c !== CF2 && c !== undefined) scr[m++] = c;
+      cnf.addFrom(scr, m);
+    };
+    // monotonicity g[j][s] -> g[j][s-1]
+    for (let j = 1; j <= k; j++) for (let s = sMin[j] + 2; s <= sMax[j]; s++) addG(GL(j, s, true), GL(j, s - 1, false));
+    // ordering: start(j+1) >= start(j) + len(j) + 1  <=>  g[j][s] -> g[j+1][s+d]
+    for (let j = 1; j < k; j++) {
+      const d = clue[j - 1] + 1;
+      for (let s = sMin[j] + 1; s <= sMax[j]; s++) addG(GL(j, s, true), GL(j + 1, s + d, false));
+    }
+    // st[j][s] <-> g[j][s] & ~g[j][s+1]
+    const stOf = [];
+    for (let j = 1; j <= k; j++) {
+      const len = clue[j - 1];
+      const starts = [];
+      for (let s = sMin[j]; s <= sMax[j]; s++) {
+        const st = cnf.newVar();
+        starts.push([s, st]);
+        addG(lit(st, true), GL(j, s, false));
+        addG(lit(st, true), GL(j, s + 1, true));
+        addG(lit(st, false), GL(j, s, true), GL(j, s + 1, false));
+        for (let t = 0; t < len; t++) addC2(lit(st, true), lit(cells[s + t], false));
+        if (s > 0) addC2(lit(st, true), lit(cells[s - 1], true));
+        if (s + len < L) addC2(lit(st, true), lit(cells[s + len], true));
+      }
+      stOf.push(starts);
+      const alo = starts.map(([, v]) => lit(v, false));
+      if (alo.length > 1) addBig(alo);
+      else if (alo.length === 1) addC2(alo[0]);
+    }
+    // covering: x_i -> some placement covering i
+    for (let i = 0; i < L; i++) {
+      const cov = [lit(cells[i], true)];
+      for (let j = 1; j <= k; j++) {
+        const len = clue[j - 1];
+        for (const [s, st] of stOf[j - 1]) if (s <= i && i < s + len) cov.push(lit(st, false));
+      }
+      if (cov.length > 1) addBig(cov);
+      else addC2(lit(cells[i], true));
+    }
+    // gap support: x_i empty -> every block starts outside [i-len+1, i]
+    for (let i = 0; i < L; i++) {
+      for (let j = 1; j <= k; j++) {
+        const len = clue[j - 1];
+        addG(lit(cells[i], false), GL(j, i + 1, false), GL(j, i - len + 1, true));
+      }
+    }
+    return;
+  }
   const M = clue.reduce((a, b) => a + b, 0) + k;
   // Automaton states 0..M: state 0 = before block 1; each block contributes
   // bj filled-states then one separator state. Accepting: M-1 and M.
@@ -430,15 +510,15 @@ function encodeLine(cnf, cells, clue) {
   }
   // reachable state range per position (transition-aware forward/backward DP)
   const lo = new Int32Array(L + 1), hi = new Int32Array(L + 1);
+  const fwd = new Uint8Array((L + 1) * (M + 1));
+  const bwd = new Uint8Array((L + 1) * (M + 1));
   {
-    const fwd = new Uint8Array((L + 1) * (M + 1));
     fwd[0] = 1;
     for (let i = 0; i < L; i++) for (let q = 0; q <= M; q++) {
       if (!fwd[i * (M + 1) + q]) continue;
       if (fValid[q]) fwd[(i + 1) * (M + 1) + q + 1] = 1;
       if (eValid[q]) fwd[(i + 1) * (M + 1) + q + eDelta[q]] = 1;
     }
-    const bwd = new Uint8Array((L + 1) * (M + 1));
     bwd[L * (M + 1) + M] = 1; bwd[L * (M + 1) + M - 1] = 1;
     for (let i = L - 1; i >= 0; i--) for (let q = 0; q <= M; q++) {
       if (fValid[q] && bwd[(i + 1) * (M + 1) + q + 1]) bwd[i * (M + 1) + q] = 1;
@@ -505,9 +585,154 @@ function encodeLine(cnf, cells, clue) {
     }
     addC(OL(i + 1, 1, false), lit(x, true));
   }
+  // ---------- round-6 encoding upgrades (opt-in via enc string) ----------
+  const hasEnc = (t) => !!enc && enc.includes(t);
+  const reach = (i, q) => q >= 0 && q <= M && fwd[i * (M + 1) + q] && bwd[i * (M + 1) + q];
+  const bigScr = new Int32Array(1024);
+  const addBig = (lits) => { for (let i = 0; i < lits.length; i++) bigScr[i] = lits[i]; cnf.addFrom(bigScr, lits.length); };
+  // explicit state vars s[i][q] (preserves reachable-set holes that order
+  // vars cannot): definition vs order vars + successor/predecessor support.
+  let sIdx = null;
+  if (hasEnc('state')) {
+    sIdx = new Int32Array((L + 1) * (M + 1)).fill(-1);
+    for (let i = 0; i <= L; i++) for (let q = 0; q <= M; q++) {
+      if (!reach(i, q)) continue;
+      const sv = cnf.newVar();
+      sIdx[i * (M + 1) + q] = sv;
+      addC(lit(sv, true), OL(i, q, false));
+      addC(lit(sv, true), OL(i, q + 1, true));
+      addC(lit(sv, false), OL(i, q, true), OL(i, q + 1, false));
+    }
+    const S = (i, q) => (q >= 0 && q <= M ? sIdx[i * (M + 1) + q] : -1);
+    for (let i = 0; i <= L; i++) {
+      const alo = [];
+      for (let q = 0; q <= M; q++) { const sv = S(i, q); if (sv >= 0) alo.push(lit(sv, false)); }
+      if (alo.length > 1) addBig(alo);
+    }
+    for (let i = 0; i < L; i++) {
+      const x = cells[i];
+      for (let q = 0; q <= M; q++) {
+        const sv = S(i, q);
+        if (sv < 0) continue;
+        if (!fValid[q]) addC(lit(sv, true), lit(x, true));
+        else {
+          const ns = S(i + 1, q + 1);
+          if (ns >= 0) addC(lit(sv, true), lit(x, true), lit(ns, false));
+          else addC(lit(sv, true), lit(x, true));
+        }
+        if (!eValid[q]) addC(lit(sv, true), lit(x, false));
+        else {
+          const ns = S(i + 1, q + eDelta[q]);
+          if (ns >= 0) addC(lit(sv, true), lit(x, false), lit(ns, false));
+          else addC(lit(sv, true), lit(x, false));
+        }
+        // successor support: s[i][q] -> some reachable successor
+        const succ = [];
+        if (fValid[q] && S(i + 1, q + 1) >= 0) succ.push(lit(S(i + 1, q + 1), false));
+        if (eValid[q] && S(i + 1, q + eDelta[q]) >= 0) succ.push(lit(S(i + 1, q + eDelta[q]), false));
+        if (succ.length) addBig([lit(sv, true), ...succ]);
+        else addC(lit(sv, true));
+      }
+      // predecessor support: s[i+1][q'] -> some reachable predecessor
+      for (let q2 = 0; q2 <= M; q2++) {
+        const sv2 = S(i + 1, q2);
+        if (sv2 < 0) continue;
+        const pred = [];
+        if (q2 >= 1 && S(i, q2 - 1) >= 0 && (fValid[q2 - 1] || (eValid[q2 - 1] && eDelta[q2 - 1] === 1))) pred.push(lit(S(i, q2 - 1), false));
+        if (S(i, q2) >= 0 && eValid[q2] && eDelta[q2] === 0) pred.push(lit(S(i, q2), false));
+        if (pred.length) addBig([lit(sv2, true), ...pred]);
+        else addC(lit(sv2, true));
+      }
+    }
+  }
+  // placement (block-start) channeling: st[j][s] <-> state(s)=S_{j-1} & x_s,
+  // st forces its block cells + flanking empties; every filled cell must be
+  // covered by some placement; at most one start per block.
+  if (hasEnc('place')) {
+    const Sj = new Int32Array(k + 1);
+    for (let j = 1; j <= k; j++) Sj[j] = Sj[j - 1] + clue[j - 1] + 1;
+    const stVars = []; // per block: array of [s, var]
+    for (let j = 1; j <= k; j++) {
+      const len = clue[j - 1], q0 = Sj[j - 1], qEnd = Sj[j] - 1;
+      const starts = [];
+      for (let s = 0; s + len <= L; s++) {
+        if (!reach(s, q0) || !reach(s + len, qEnd)) continue;
+        const st = cnf.newVar();
+        starts.push([s, st]);
+        addC(lit(st, true), OL(s, q0, false));
+        addC(lit(st, true), OL(s, q0 + 1, true));
+        addC(lit(st, true), lit(cells[s], false));
+        addC(lit(st, false), OL(s, q0, true), OL(s, q0 + 1, false), lit(cells[s], true));
+        for (let t = 1; t < len; t++) addC(lit(st, true), lit(cells[s + t], false));
+        if (s > 0) addC(lit(st, true), lit(cells[s - 1], true));
+        if (s + len < L) addC(lit(st, true), lit(cells[s + len], true));
+      }
+      stVars.push(starts);
+      // at most one start per block (sequential counter)
+      if (starts.length > 1) {
+        const vs = starts.map(([, v]) => v);
+        const sv = [];
+        for (let i = 0; i < vs.length - 1; i++) sv.push(cnf.newVar());
+        addC(lit(vs[0], true), lit(sv[0], false));
+        for (let i = 1; i < vs.length - 1; i++) {
+          addC(lit(vs[i], true), lit(sv[i], false));
+          addC(lit(sv[i - 1], true), lit(sv[i], false));
+          addC(lit(vs[i], true), lit(sv[i - 1], true));
+        }
+        addC(lit(vs[vs.length - 1], true), lit(sv[sv.length - 1], true));
+      }
+    }
+    // covering: x_i -> some placement covering i
+    for (let i = 0; i < L; i++) {
+      const cov = [lit(cells[i], true)];
+      for (let j = 1; j <= k; j++) {
+        const len = clue[j - 1];
+        for (const [s, st] of stVars[j - 1]) if (s <= i && i < s + len) cov.push(lit(st, false));
+      }
+      if (cov.length > 1) addBig(cov);
+      else addC(lit(cells[i], true));
+    }
+    // gap support via state vars: empty cell -> state(i) is an e-state
+    if (sIdx) {
+      for (let i = 0; i < L; i++) {
+        const sup = [lit(cells[i], false)];
+        for (let q = 0; q <= M; q++) {
+          if (!eValid[q]) continue;
+          const sv = sIdx[i * (M + 1) + q];
+          if (sv >= 0) sup.push(lit(sv, false));
+        }
+        if (sup.length > 1) addBig(sup);
+      }
+    }
+  }
+  // cardinality: exactly sum(clue) filled cells (sequential counters both ways)
+  if (hasEnc('card')) {
+    const S = clue.reduce((a, b) => a + b, 0);
+    const atMost = (litsArr, kk) => {
+      const n = litsArr.length;
+      if (kk >= n) return;
+      if (kk <= 0) { for (const l of litsArr) addC(l ^ 1); return; }
+      const sv = [];
+      for (let i = 0; i < n - 1; i++) { const row = []; for (let j = 0; j < kk; j++) row.push(cnf.newVar()); sv.push(row); }
+      addC(litsArr[0] ^ 1, lit(sv[0][0], false));
+      for (let j = 1; j < kk; j++) addC(lit(sv[0][j], true));
+      for (let i = 1; i < n - 1; i++) {
+        addC(litsArr[i] ^ 1, lit(sv[i][0], false));
+        addC(lit(sv[i - 1][0], true), lit(sv[i][0], false));
+        for (let j = 1; j < kk; j++) {
+          addC(litsArr[i] ^ 1, lit(sv[i - 1][j - 1], true), lit(sv[i][j], false));
+          addC(lit(sv[i - 1][j], true), lit(sv[i][j], false));
+        }
+        addC(litsArr[i] ^ 1, lit(sv[i - 1][kk - 1], true));
+      }
+      addC(litsArr[n - 1] ^ 1, lit(sv[n - 2][kk - 1], true));
+    };
+    atMost(cells.map((c) => lit(c, false)), S);
+    atMost(cells.map((c) => lit(c, true)), L - S);
+  }
 }
 
-function buildCNF(P) {
+function buildCNF(P, enc) {
   const cnf = new CNF();
   const cellVar = new Int32Array(P.W * P.H);
   for (let i = 0; i < P.W * P.H; i++) cellVar[i] = cnf.newVar();
@@ -515,12 +740,12 @@ function buildCNF(P) {
   for (let y = 0; y < P.H; y++) {
     rowCells.length = 0;
     for (let x = 0; x < P.W; x++) rowCells.push(cellVar[y * P.W + x]);
-    encodeLine(cnf, rowCells, P.rows[y]);
+    encodeLine(cnf, rowCells, P.rows[y], enc);
   }
   for (let x = 0; x < P.W; x++) {
     colCells.length = 0;
     for (let y = 0; y < P.H; y++) colCells.push(cellVar[y * P.W + x]);
-    encodeLine(cnf, colCells, P.cols[x]);
+    encodeLine(cnf, colCells, P.cols[x], enc);
   }
   return { cnf, cellVar };
 }
@@ -1409,20 +1634,21 @@ class CDCL {
         else setB = r === 'failed' ? null : r;
       }
       if (done && setA && setB) {
+        if (this.probeBump) this.activity[v] += this.varInc * (1 + Math.log2(1 + setA.length * setB.length));
         const epoch = ++this.pmEpoch;
         for (const y of setB) this.pmMark[y] = epoch;
-        // binary nogoods: v-side implications of cell vars
+        // binary nogoods: v-side implications (cell vars, or all vars if nbAll)
         let nb = 0;
         for (const y of setA) {
           if ((y >> 1) === v) continue;
-          if (nb < this.nbCap && this.cellVarSet && this.cellVarSet.has(y >> 1)) {
+          if (nb < this.nbCap && (this.nbAll || (this.cellVarSet && this.cellVarSet.has(y >> 1)))) {
             this.addClause([lit(v, true), y], true); nb++;
           }
         }
         nb = 0;
         for (const y of setB) {
           if ((y >> 1) === v) continue;
-          if (nb < this.nbCap && this.cellVarSet && this.cellVarSet.has(y >> 1)) {
+          if (nb < this.nbCap && (this.nbAll || (this.cellVarSet && this.cellVarSet.has(y >> 1)))) {
             this.addClause([lit(v, false), y], true); nb++;
           }
         }
@@ -1439,6 +1665,217 @@ class CDCL {
           const c = this.propagate();
           if (c !== -1) return 'unsat';
         }
+      }
+    }
+    return null;
+  }
+  // Subsumption + self-subsuming resolution over learnt clauses (level 0).
+  subsumeRound(checkBudget) {
+    const ls = this.learnts.slice();
+    if (ls.length < 200) return null;
+    const occ = new Map();
+    for (let ci = 0; ci < ls.length; ci++) {
+      const off = ls[ci], size = this.pool[off], base = off + 4;
+      for (let i = 0; i < size; i++) {
+        const l = this.pool[base + i];
+        let a = occ.get(l);
+        if (!a) occ.set(l, a = []);
+        a.push(ci);
+      }
+    }
+    const order = ls.map((off, ci) => ci).sort((a, b) => (this.pool[ls[a]] - this.pool[ls[b]]) || (ls[a] - ls[b]));
+    const deleted = new Set();
+    let checks = 0;
+    const markEpoch = () => ++this.pmEpoch;
+    for (const ci of order) {
+      if (checks > checkBudget) break;
+      const cOff = ls[ci];
+      if (deleted.has(cOff)) continue;
+      const cSize = this.pool[cOff], cBase = cOff + 4;
+      // rarest literal of C
+      let rareLit = -1, rareLen = Infinity;
+      for (let i = 0; i < cSize; i++) {
+        const l = this.pool[cBase + i];
+        const len = occ.get(l).length;
+        if (len < rareLen) { rareLen = len; rareLit = l; }
+      }
+      const ep = markEpoch();
+      for (let i = 0; i < cSize; i++) this.pmMark[this.pool[cBase + i]] = ep;
+      for (const di of occ.get(rareLit)) {
+        if (di === ci) continue;
+        const dOff = ls[di];
+        if (deleted.has(dOff)) continue;
+        const dSize = this.pool[dOff];
+        if (dSize < cSize - 1) continue;
+        checks += dSize;
+        if (checks > checkBudget) break;
+        const dBase = dOff + 4;
+        let inC = 0, ssrLit = -1, ssrCount = 0;
+        for (let i = 0; i < dSize; i++) {
+          const l = this.pool[dBase + i];
+          if (this.pmMark[l] === ep) inC++;
+          else if (this.pmMark[l ^ 1] === ep) { ssrLit = l; ssrCount++; }
+        }
+        if (inC === cSize) {
+          // C subsumes D (or duplicate): delete D
+          if (!this.locked(dOff)) {
+            this.detachClause(dOff);
+            deleted.add(dOff);
+          }
+        } else if (ssrCount === 1 && inC === cSize - 1) {
+          // self-subsuming resolution: remove ssrLit from D
+          if (this.locked(dOff)) continue;
+          const nl = [];
+          for (let i = 0; i < dSize; i++) {
+            const l = this.pool[dBase + i];
+            if (l !== ssrLit) nl.push(l);
+          }
+          this.detachClause(dOff);
+          deleted.add(dOff);
+          if (nl.length === 1) {
+            if (!this.enqueue(nl[0])) return 'unsat';
+            const c = this.propagate();
+            if (c !== -1) return 'unsat';
+          } else if (nl.length >= 2) {
+            const noff = this.addClause(nl, true);
+            this.pool[noff + 2] = this.pool[dOff + 2];
+          }
+        }
+      }
+    }
+    if (deleted.size) this.learnts = this.learnts.filter((o) => !deleted.has(o));
+    return null;
+  }
+  // Depth-2 lookahead at level 0: for top candidate v, probe both sides;
+  // pick u from the symmetric difference; probe all 4 (v,u) combos.
+  // 4-way common implications become units; pairwise-common (over u) become
+  // binary nogoods on v; failed combos learn via analyze.
+  la2Round(propBudget) {
+    this._deferHeap = true;
+    try { return this._la2RoundInner(propBudget); }
+    finally { this._deferHeap = false; this.heapRebuild(); }
+  }
+  _la2RoundInner(propBudget) {
+    const startProps = this.propagations;
+    const K = this.la2K ?? 24;
+    const nbCap2 = this.la2NbCap ?? 24;
+    const handleConfl = (confl) => {
+      this.conflicts++;
+      const { learnt, btLevel, lbd } = this.analyze(confl);
+      this.cancelUntil(btLevel);
+      if (learnt.length === 1) {
+        if (!this.enqueue(learnt[0])) return 'unsat';
+      } else {
+        const noff = this.addClause(learnt, true);
+        this.pool[noff + 2] = lbd;
+        this.enqueue(learnt[0], noff);
+      }
+      const c2 = this.propagate();
+      if (c2 !== -1 && this.trailLim.length === 0) return 'unsat';
+      if (c2 !== -1) this.cancelUntil(0);
+      return 'failed';
+    };
+    const probe1 = (l, list) => {
+      const mark = this.trailLen;
+      this.trailLim.push(mark);
+      this.enqueue(l);
+      const confl = this.propagate();
+      if (confl !== -1) return handleConfl(confl);
+      list.length = 0;
+      for (let i = mark; i < this.trailLen; i++) list.push(this.trail[i]);
+      this.cancelUntil(0);
+      return list;
+    };
+    const probe2 = (l1, l2, list) => {
+      const mark = this.trailLen;
+      this.trailLim.push(mark);
+      this.enqueue(l1);
+      let confl = this.propagate();
+      if (confl !== -1) return handleConfl(confl);
+      this.trailLim.push(this.trailLen);
+      this.enqueue(l2);
+      confl = this.propagate();
+      if (confl !== -1) return handleConfl(confl);
+      list.length = 0;
+      for (let i = mark; i < this.trailLen; i++) list.push(this.trail[i]);
+      this.cancelUntil(0);
+      return list;
+    };
+    const cands = (this.cellVarsArr || []).filter((v) => this.assigns[v] === UNDEF);
+    cands.sort((a, b) => this.scoreOf(b) - this.scoreOf(a) || a - b);
+    const setA = [], setB = [], s00 = [], s01 = [], s10 = [], s11 = [];
+    for (const v of cands.slice(0, K)) {
+      if (this.propagations - startProps > propBudget) break;
+      if (this.assigns[v] !== UNDEF) continue;
+      const A = probe1(lit(v, false), setA);
+      if (A === 'unsat') return 'unsat';
+      if (this.assigns[v] !== UNDEF) continue;
+      const B = probe1(lit(v, true), setB);
+      if (B === 'unsat') return 'unsat';
+      if (A === 'failed' || B === 'failed') continue;
+      // choose u: highest-activity cell var in symmetric difference
+      const epA = ++this.pmEpoch;
+      for (const y of A) this.pmMark[y] = epA;
+      const epB = ++this.pmEpoch;
+      for (const y of B) this.pmMark[y] = epB;
+      let u = -1, uScore = -1;
+      const consider = (y) => {
+        const w = y >> 1;
+        if (w === v || this.assigns[w] !== UNDEF) return;
+        if (this.cellVarSet && !this.cellVarSet.has(w)) return;
+        const sc = this.scoreOf(w);
+        if (sc > uScore) { uScore = sc; u = w; }
+      };
+      for (const y of A) if (this.pmMark[y] !== epB) consider(y);
+      for (const y of B) if (this.pmMark[y] !== epA) consider(y);
+      if (u < 0) continue;
+      const combos = [
+        [lit(v, false), lit(u, false), s00],
+        [lit(v, false), lit(u, true), s01],
+        [lit(v, true), lit(u, false), s10],
+        [lit(v, true), lit(u, true), s11],
+      ];
+      const okSets = [];
+      let bad = false;
+      for (const [l1, l2, lst] of combos) {
+        if (this.propagations - startProps > propBudget) { bad = true; break; }
+        const r = probe2(l1, l2, lst);
+        if (r === 'unsat') return 'unsat';
+        if (r !== 'failed') okSets.push(lst);
+        else okSets.push(null);
+      }
+      if (bad) break;
+      // 4-way intersection -> units
+      const live = okSets.filter(Boolean);
+      if (live.length === 4) {
+        const inAll = [];
+        const inS01 = new Set(s01);
+        const inS10 = new Set(s10);
+        const inS11 = new Set(s11);
+        for (const y of s00) {
+          const w = y >> 1;
+          if (w === v || w === u) continue;
+          if (inS01.has(y) && inS10.has(y) && inS11.has(y) && this.assigns[w] === UNDEF) inAll.push(y);
+        }
+        for (const y of inAll) this.enqueue(y);
+        if (inAll.length) {
+          const c = this.propagate();
+          if (c !== -1) return 'unsat';
+        }
+        // pairwise (over u) common -> binary nogoods on v
+        const addPair = (sA, sB, lv) => {
+          const inB = new Set(sB);
+          let nb = 0;
+          for (const y of sA) {
+            const w = y >> 1;
+            if (w === v || w === u || nb >= nbCap2) continue;
+            if (inB.has(y) && (this.nbAll || (this.cellVarSet && this.cellVarSet.has(w)))) {
+              this.addClause([lv ^ 1, y], true); nb++;
+            }
+          }
+        };
+        addPair(s00, s01, lit(v, false));
+        addPair(s10, s11, lit(v, true));
       }
     }
     return null;
@@ -1613,11 +2050,23 @@ class CDCL {
   // search until solved or budgets exhausted. Returns 'sat'|'unsat'|'budget'.
   search(maxConflicts, opts = {}) {
     if (!this.ok) return 'unsat';
-    const probe = !!opts.probe;
+    const probe = !!opts.probe && !(opts.baseLevel > 0);
+    const baseLevel = opts.baseLevel ?? 0;
+    this._core = null;
     const probeEvery = opts.probeEvery || 8000;
     const probeK = opts.probeK || 200;
     const probeBudget = opts.probeBudget || 2000000;
     this.nbCap = opts.nbCap ?? 24;
+    this.nbAll = !!opts.nbAll;
+    this.la2 = !!opts.la2;
+    this.la2Every = opts.la2Every ?? 30000;
+    this.la2Budget = opts.la2Budget ?? 6000000;
+    this.la2K = opts.la2K ?? 24;
+    this.la2NbCap = opts.la2NbCap ?? 24;
+    this.subsume = !!opts.subsume;
+    this.subsEvery = opts.subsEvery ?? 20000;
+    this.subsBudget = opts.subsBudget ?? 3000000;
+    this.probeBump = !!opts.probeBump;
     this.minCap = opts.minCap ?? 1000000;
     this.minSteps = opts.minSteps ?? 1000000;
     this.laMergeCap = opts.mergeCap ?? 6;
@@ -1638,6 +2087,8 @@ class CDCL {
       };
     }
     let nextProbe = ss.nextProbe;
+    let nextLa2 = this.la2 ? this.la2Every : Infinity;
+    let nextSubs = this.subsume ? this.subsEvery : Infinity;
     let nextVivify = ss.nextVivify;
     const runProbe = () => {
       let cands;
@@ -1653,9 +2104,32 @@ class CDCL {
     };
     if (probe && !this.searchStarted) {
       this.searchStarted = true;
-      const r = runProbe();
-      if (r) return r;
-      if (this.trailLen >= this.nVars) return 'sat';
+      if (opts.probeDeep) {
+        // iterated level-0 probing to fixpoint: repeat rounds while the
+        // level-0 trail keeps growing (bounded by probeDeepBudget props).
+        const deepBudget = opts.probeDeepBudget ?? 20000000;
+        const deepK = opts.probeDeepK ?? probeK;
+        const startP = this.propagations;
+        let prevTrail = -1;
+        while (this.trailLen !== prevTrail && this.propagations - startP < deepBudget) {
+          prevTrail = this.trailLen;
+          let cands;
+          if (opts.probeAll) {
+            cands = [];
+            for (let v = 0; v < this.nVars; v++) if (this.assigns[v] === UNDEF) cands.push(v);
+          } else {
+            cands = (this.cellVarsArr || []).filter((v) => this.assigns[v] === UNDEF);
+          }
+          cands.sort((a, b) => this.scoreOf(b) - this.scoreOf(a) || a - b);
+          const r = this.probeRound(cands.slice(0, deepK), Math.min(probeBudget, deepBudget - (this.propagations - startP)));
+          if (r === 'unsat') return 'unsat';
+          if (this.trailLen >= this.nVars) return 'sat';
+        }
+      } else {
+        const r = runProbe();
+        if (r) return r;
+        if (this.trailLen >= this.nVars) return 'sat';
+      }
     }
     let nextReduce = ss.nextReduce !== null ? ss.nextReduce : this.conflicts + (opts.reduceEvery || 2000);
     let pendingConfl = -1;
@@ -1674,8 +2148,17 @@ class CDCL {
       if (confl !== -1) {
         this.conflicts++;
         if (stallConf && this.conflicts > 8000 && this.conflicts - (this._lastProgConf || 0) > stallConf && this.maxTrail < 0.45 * this.nVars && this.lvl0Max < 8000) { saveSS(); return 'stall'; }
-        if (this.trailLim.length === 0) { saveSS(); return 'unsat'; }
+        if (this.trailLim.length === baseLevel) {
+          if (baseLevel === 0) { saveSS(); return 'unsat'; }
+          const { learnt } = this.analyze(confl);
+          this._core = learnt.filter((l) => this.level[l >> 1] >= 1 && this.level[l >> 1] <= baseLevel).map((l) => l >> 1);
+          saveSS(); return 'unsat';
+        }
         const { learnt, btLevel, lbd } = this.analyze(confl);
+        if (btLevel < baseLevel) {
+          this._core = learnt.filter((l) => this.level[l >> 1] >= 1 && this.level[l >> 1] <= baseLevel).map((l) => l >> 1);
+          saveSS(); return 'unsat';
+        }
         this.cancelUntil(btLevel);
         if (learnt.length === 1) {
           if (!this.enqueue(learnt[0])) { saveSS(); return 'unsat'; }
@@ -1696,7 +2179,7 @@ class CDCL {
             for (let ti = 0; ti < this.trailLen; ti++) { const l = this.trail[ti]; this.targetPhase[l >> 1] = this.assigns[l >> 1] === TRUE ? 1 : 0; }
             this.targetSaved = true;
           }
-          this.cancelUntil(0);
+          this.cancelUntil(baseLevel);
           lbdQSize = 0; lbdQSum = 0; lbdQHead = 0;
         }
         if (this.conflicts >= nextReduce) {
@@ -1709,10 +2192,24 @@ class CDCL {
           nextProbe = this.conflicts + probeEvery;
           if (this.trailLen >= this.nVars) { saveSS(); return 'sat'; }
         }
-        if (vivifyOn && this.conflicts >= nextVivify && this.trailLim.length === 0) {
+        if (vivifyOn && baseLevel === 0 && this.conflicts >= nextVivify && this.trailLim.length === 0) {
           const r = this.vivifyRound(vivifyBudget);
           if (r === 'unsat') { saveSS(); return 'unsat'; }
           nextVivify = this.conflicts + vivifyEvery;
+          if (this.trailLen >= this.nVars) { saveSS(); return 'sat'; }
+        }
+        if (this.la2 && baseLevel === 0 && this.conflicts >= nextLa2 && this.trailLim.length === 0) {
+          const r2 = this.la2Round(this.la2Budget);
+          if (r2 === 'unsat') { saveSS(); return 'unsat'; }
+          const l0b = this.trailLim.length ? this.trailLim[0] : this.trailLen;
+          if (l0b > this.lvl0Max) this.lvl0Max = l0b;
+          nextLa2 = this.conflicts + this.la2Every;
+          if (this.trailLen >= this.nVars) { saveSS(); return 'sat'; }
+        }
+        if (this.subsume && baseLevel === 0 && this.conflicts >= nextSubs && this.trailLim.length === 0) {
+          const r3 = this.subsumeRound(this.subsBudget);
+          if (r3 === 'unsat') { saveSS(); return 'unsat'; }
+          nextSubs = this.conflicts + this.subsEvery;
           if (this.trailLen >= this.nVars) { saveSS(); return 'sat'; }
         }
         if (this.conflicts >= maxConflicts) { saveSS(); return 'budget'; }
@@ -1759,10 +2256,13 @@ class CDCL {
 }
 
 const cnfCache = new WeakMap();
-function encodeCached(P) {
-  let e = cnfCache.get(P);
+function encodeCached(P, enc) {
+  const key = enc || '';
+  let m = cnfCache.get(P);
+  if (!m) { m = new Map(); cnfCache.set(P, m); }
+  let e = m.get(key);
   if (e) return e;
-  const { cnf, cellVar } = buildCNF(P);
+  const { cnf, cellVar } = buildCNF(P, enc);
   cnf.data = cnf.data.subarray(0, cnf.len);
   const basePhase = new Int8Array(cnf.nVars);
   const rm = [], cm = [];
@@ -1777,15 +2277,15 @@ function encodeCached(P) {
   for (let y = 0; y < P.H; y++) for (let x = 0; x < P.W; x++) tight[y * P.W + x] = Math.min(rowCnt[y], colCnt[x]);
   const probeOrder = Array.from(cellVar).sort((a, b) => tight[a] - tight[b] || a - b);
   e = { cnf, cellVar, basePhase, probeOrder, rm, cm };
-  cnfCache.set(P, e);
+  m.set(key, e);
   return e;
 }
 function evictCNF(P) {
-  const e = cnfCache.get(P);
-  if (e) { try { e.cnf.data.buffer.transfer(0); } catch {} cnfCache.delete(P); }
+  const m = cnfCache.get(P);
+  if (m) { for (const e of m.values()) { try { e.cnf.data.buffer.transfer(0); } catch {} } cnfCache.delete(P); }
 }
 function makeCDCLFor(P, opts = {}) {
-  const { cnf, cellVar, basePhase, probeOrder, rm, cm } = encodeCached(P);
+  const { cnf, cellVar, basePhase, probeOrder, rm, cm } = encodeCached(P, opts.enc);
   const initPhase = Int8Array.from(basePhase);
   if (opts.phaseFlip) {
     for (let i = 0; i < P.W * P.H; i++) initPhase[cellVar[i]] ^= 1;
@@ -1818,8 +2318,7 @@ const CFG = {
   C: { probe: true, probeEvery: 4000, reduceEvery: 4000, keepLbd: 4 },
   D: { probe: true, laProbe: true, vivify: true },
 };
-if (KNOBS.cfg) for (const k of Object.keys(KNOBS.cfg)) CFG[k] = { ...(CFG[k] || {}), ...KNOBS.cfg[k] };
-const PROP_BUDGET = K('propBudget', 128000000);
+const PROP_BUDGET = K('propBudget', 112000000);
 const PER_BIG_PROPS = K('perBigProps', 150000000);
 const V1_TOTAL_BUDGET = 2200000;
 
@@ -1837,12 +2336,270 @@ function newPool() { return { data: new Int32Array(1 << 16), len: 0, count: 0, k
 // Order by score = biteA + 30000*mtFrac; mains continue in place with
 // reserve-based caps. Attempts 2+ (config switches) run fresh with pool
 // import in the redistribution phases.
+// ---- Belief propagation + assumption-core repair for big puzzles ----
+// BP over the cell/line factor graph: line factors compute exact weighted
+// marginals via automaton forward-backward DP (per-position normalized).
+// Polarized cells become CDCL assumptions; unsat cores identify wrongly
+// polarized cells, which are dropped and the solve retried.
+const _bpAlpha = new Float64Array(71 * 2600);
+const _bpBeta = new Float64Array(71 * 2600);
+function bpLineMarginals(clue, w, out) {
+  const n = w.length, k = clue.length;
+  const maxB = k ? Math.max(...clue) : 0;
+  const S = (k + 1) * (maxB + 1);
+  const alpha = _bpAlpha, beta = _bpBeta;
+  alpha.fill(0, 0, (n + 1) * S); beta.fill(0, 0, (n + 1) * S);
+  alpha[0] = 1;
+  for (let i = 0; i < n; i++) {
+    const w1 = w[i], w0 = 1 - w1;
+    const base = i * S, nb = (i + 1) * S;
+    let sum = 0;
+    for (let j = 0; j <= k; j++) {
+      const jb = j * (maxB + 1);
+      for (let r = 0; r <= maxB; r++) {
+        const a = alpha[base + jb + r];
+        if (a === 0) continue;
+        if (r === 0) alpha[nb + jb] += a * w0;
+        else if (j < k && r === clue[j]) alpha[nb + jb + (maxB + 1)] += a * w0;
+        if (j < k && r < clue[j]) alpha[nb + jb + r + 1] += a * w1;
+      }
+    }
+    for (let s = 0; s < S; s++) sum += alpha[nb + s];
+    if (sum <= 0) return false;
+    const inv = 1 / sum;
+    for (let s = 0; s < S; s++) alpha[nb + s] *= inv;
+  }
+  const nb = n * S;
+  let bsum = 0;
+  for (let j = 0; j <= k; j++) {
+    const jb = j * (maxB + 1);
+    for (let r = 0; r <= maxB; r++) {
+      if ((j === k && r === 0) || (k > 0 && j === k - 1 && r === clue[k - 1])) { beta[nb + jb + r] = 1; bsum++; }
+    }
+  }
+  if (!bsum) return false;
+  for (let i = n - 1; i >= 0; i--) {
+    const w1 = w[i], w0 = 1 - w1;
+    const base = i * S, nb2 = (i + 1) * S;
+    let sum = 0;
+    for (let j = 0; j <= k; j++) {
+      const jb = j * (maxB + 1);
+      for (let r = 0; r <= maxB; r++) {
+        let b = 0;
+        if (r === 0) b += w0 * beta[nb2 + jb];
+        else if (j < k && r === clue[j]) b += w0 * beta[nb2 + jb + (maxB + 1)];
+        if (j < k && r < clue[j]) b += w1 * beta[nb2 + jb + r + 1];
+        beta[base + jb + r] = b;
+        sum += b;
+      }
+    }
+    if (sum <= 0) return false;
+    const inv = 1 / sum;
+    for (let s = 0; s < S; s++) beta[base + s] *= inv;
+  }
+  for (let i = 0; i < n; i++) {
+    const w1 = w[i], w0 = 1 - w1;
+    const base = i * S, nb2 = (i + 1) * S;
+    let num1 = 0, num0 = 0;
+    for (let j = 0; j <= k; j++) {
+      const jb = j * (maxB + 1);
+      for (let r = 0; r <= maxB; r++) {
+        const a = alpha[base + jb + r];
+        if (a === 0) continue;
+        if (j < k && r < clue[j]) num1 += a * w1 * beta[nb2 + jb + r + 1];
+        if (r === 0) num0 += a * w0 * beta[nb2 + jb];
+        else if (j < k && r === clue[j]) num0 += a * w0 * beta[nb2 + jb + (maxB + 1)];
+      }
+    }
+    const tot = num1 + num0;
+    out[i] = tot > 0 ? num1 / tot : 0.5;
+  }
+  return true;
+}
+function bpMarginals(P, opsBudget) {
+  const W = P.W, H = P.H, N = W * H;
+  const msgR = new Float64Array(N).fill(0.5), msgC = new Float64Array(N).fill(0.5);
+  const w = new Float64Array(70), m = new Float64Array(70);
+  let ops = 0;
+  const lineOps = (clue, n) => n * (clue.length + 1) * 4;
+  for (let round = 0; round < K('bpRounds', 60); round++) {
+    let maxDelta = 0;
+    for (let li = 0; li < H + W; li++) {
+      const isRow = li < H;
+      const clue = isRow ? P.rows[li] : P.cols[li - H];
+      const n = isRow ? W : H;
+      ops += lineOps(clue, n);
+      if (ops > opsBudget) break;
+      for (let i = 0; i < n; i++) {
+        const c = isRow ? li * W + i : i * W + (li - H);
+        const v = isRow ? msgC[c] : msgR[c];
+        w[i] = v < 1e-9 ? 1e-9 : v > 1 - 1e-9 ? 1 - 1e-9 : v;
+      }
+      if (!bpLineMarginals(clue, w.subarray(0, n), m)) return null;
+      for (let i = 0; i < n; i++) {
+        const c = isRow ? li * W + i : i * W + (li - H);
+        const a1 = m[i] / w[i], a0 = (1 - m[i]) / (1 - w[i]);
+        const cav = a1 / (a1 + a0);
+        const tgt = isRow ? msgR : msgC;
+        const nv = tgt[c] * K('bpDamp', 0.3) + cav * (1 - K('bpDamp', 0.3));
+        const d = Math.abs(nv - tgt[c]);
+        if (d > maxDelta) maxDelta = d;
+        tgt[c] = nv < 1e-9 ? 1e-9 : nv > 1 - 1e-9 ? 1 - 1e-9 : nv;
+      }
+    }
+    if (maxDelta < 1e-7 || ops > opsBudget) break;
+  }
+  const marg = new Float64Array(N);
+  for (let i = 0; i < N; i++) {
+    const a = msgR[i] * msgC[i], b = (1 - msgR[i]) * (1 - msgC[i]);
+    marg[i] = a / (a + b);
+  }
+  return { marg, ops };
+}
+function bpExpandCore(cd, learntLits, assumpVarSet, varToCell) {
+  const core = new Set();
+  const seen = new Set();
+  const stack = learntLits.map((l) => l >> 1);
+  while (stack.length) {
+    const v = stack.pop();
+    if (seen.has(v)) continue;
+    seen.add(v);
+    if (assumpVarSet.has(v)) { core.add(varToCell[v]); continue; }
+    if (cd.level[v] === 0) continue;
+    const r = cd.reason[v];
+    if (r >= 0) {
+      const size = cd.pool[r], base = r + 4;
+      for (let i = 0; i < size; i++) stack.push(cd.pool[base + i] >> 1);
+    } else if (r < -1) {
+      stack.push(((-r - 2) >> 1) >> 1);
+    }
+  }
+  return [...core];
+}
+// Clone a pristine CDCL (post-construction state) via memcpy of its arenas:
+// far cheaper than rebuilding watch lists per repair iteration.
+function cloneCDCL(t) {
+  const cd = Object.create(CDCL.prototype);
+  const cp = (Ctor, a) => { if (!a) return null; const v = allocTyped(Ctor, a.length); v.set(a); return v; };
+  cd.nVars = t.nVars;
+  cd.assigns = cp(Int8Array, t.assigns); cd.level = cp(Int32Array, t.level); cd.reason = cp(Int32Array, t.reason);
+  cd.phase = cp(Int8Array, t.phase); cd.activity = cp(Float64Array, t.activity); cd.seen = cp(Uint8Array, t.seen);
+  cd.trail = cp(Int32Array, t.trail); cd.trailLen = t.trailLen; cd.trailLim = []; cd.qhead = t.qhead;
+  cd.ok = t.ok; cd.conflicts = 0; cd.decisions = 0; cd.propagations = 0; cd.maxTrail = 0; cd.lvl0Max = 0;
+  cd.varInc = 1; cd.claInc = 1; cd.varDecay = t.varDecay; cd.invVarDecay = t.invVarDecay; cd.keepLbd = t.keepLbd;
+  cd.chb = t.chb; cd.chbAlpha = t.chbAlpha; cd.chbScore = cp(Float64Array, t.chbScore); cd.chbLast = cp(Int32Array, t.chbLast);
+  cd.cellVarsArr = t.cellVarsArr; cd.cellVarSet = t.cellVarSet; cd.probeRank = cp(Int32Array, t.probeRank);
+  cd.pool = cp(Int32Array, t.pool); cd.poolF = new Float32Array(cd.pool.buffer); cd.poolLen = t.poolLen; cd.learnts = [];
+  cd.wArena = cp(Int32Array, t.wArena); cd.wArenaLen = t.wArenaLen; cd.wOff = cp(Int32Array, t.wOff); cd.wLen = cp(Int32Array, t.wLen); cd.wCap = cp(Int32Array, t.wCap);
+  cd.iArena = cp(Int32Array, t.iArena); cd.iArenaLen = t.iArenaLen; cd.iOff = cp(Int32Array, t.iOff); cd.iLen = cp(Int32Array, t.iLen); cd.iCap = cp(Int32Array, t.iCap);
+  cd.heap = cp(Int32Array, t.heap); cd.heapPos = cp(Int32Array, t.heapPos); cd.heapSize = t.heapSize;
+  cd.lastProbe = cp(Int32Array, t.lastProbe); cd.searchStarted = false;
+  cd.pmMark = cp(Int32Array, t.pmMark); cd.pmEpoch = 0; cd.pmListA = []; cd.pmListB = [];
+  cd._ss = null; cd._core = null; cd._deferHeap = false; cd._lastProgConf = 0; cd._conflQ = -1;
+  cd.useTargetPhase = false; cd.targetPhase = null; cd.bestTrail = 0; cd.targetSaved = false;
+  cd.nbCap = 24; cd.nbAll = false; cd.la2 = false; cd.subsume = false; cd.probeBump = false;
+  cd.minCap = 1000000; cd.minSteps = 1000000; cd.laMergeCap = 6; cd.cellOnly = false; cd.bumpLearntOnly = false;
+  return cd;
+}
+function solveBigBP(P, propCap) {
+  const bp = bpMarginals(P, K('bpOpsBudget', 500000000));
+  if (!bp) return { grid: null, props: 0, ops: 0 };
+  const marg = bp.marg;
+  const N = P.W * P.H;
+  const pol = (i) => Math.abs(marg[i] - 0.5);
+  const cfg = { ...CFG.N };
+  const tauBands = [0.495, 0.45, 0.4, 0.35, 0.3];
+  let band = 0;
+  const dropped = new Set();
+  const assumpVal = new Int8Array(N);
+  for (let i = 0; i < N; i++) assumpVal[i] = marg[i] >= 0.5 ? 1 : 0;
+  let totProps = 0;
+  const tmpl = makeCDCLFor(P, cfg);
+  const cellVar = tmpl.cellVar;
+  for (let iter = 0; iter < 40; iter++) {
+    if (totProps >= propCap) break;
+    const units = [];
+    for (let i = 0; i < N; i++) if (pol(i) >= tauBands[band] && !dropped.has(i)) units.push(i);
+    const cd = cloneCDCL(tmpl.cd);
+    for (let i = 0; i < N; i++) cd.phase[cellVar[i]] = assumpVal[i];
+    let confl = false;
+    for (const i of units) if (!cd.enqueue((cellVar[i] << 1) | (assumpVal[i] === 1 ? 0 : 1))) confl = true;
+    if (!confl && cd.propagate() !== -1) confl = true;
+    let r = 'unsat';
+    if (!confl) r = cd.search(2000000, { ...cfg, maxProps: Math.min(K('bpIterCap', 4000000), propCap - totProps) });
+    totProps += cd.propagations;
+    if (r === 'sat') {
+      const grid = gridFromCD(cd, cellVar, P);
+      cd.dispose(); tmpl.cd.dispose();
+      return { grid: verifyGrid(P, grid) ? grid : null, props: totProps, ops: bp.ops };
+    }
+    cd.dispose();
+    if (r === 'budget') {
+      if (band < tauBands.length - 1) { band++; continue; }
+      break;
+    }
+    // unsat: extract core via an assumption run over the same unit set
+    const cd2 = cloneCDCL(tmpl.cd), cellVar2 = cellVar;
+    for (let i = 0; i < N; i++) cd2.phase[cellVar2[i]] = assumpVal[i];
+    const varToCell = new Int32Array(cd2.nVars).fill(-1);
+    for (let i = 0; i < N; i++) varToCell[cellVar2[i]] = i;
+    const assumpVarSet = new Set(units.map((i) => cellVar2[i]));
+    let learntLits = null;
+    for (const i of units) {
+      cd2.trailLim.push(cd2.trailLen);
+      const l = (cellVar2[i] << 1) | (assumpVal[i] === 1 ? 0 : 1);
+      if (!cd2.enqueue(l)) { learntLits = [l ^ 1]; break; }
+      const c = cd2.propagate();
+      if (c !== -1) { learntLits = cd2.analyze(c).learnt; break; }
+    }
+    if (!learntLits) {
+      const r2 = cd2.search(2000000, { ...cfg, maxProps: Math.min(K('bpIterCap', 4000000), propCap - totProps), baseLevel: units.length });
+      if (r2 === 'sat') {
+        const grid = gridFromCD(cd2, cellVar2, P);
+        totProps += cd2.propagations;
+        cd2.dispose(); tmpl.cd.dispose();
+        return { grid: verifyGrid(P, grid) ? grid : null, props: totProps, ops: bp.ops };
+      }
+      if (r2 === 'unsat' && cd2._core) learntLits = cd2._core.map((v) => v << 1);
+    }
+    totProps += cd2.propagations;
+    const core = learntLits ? bpExpandCore(cd2, learntLits, assumpVarSet, varToCell) : [];
+    cd2.dispose();
+    if (!core.length) break;
+    core.sort((a, b) => pol(a) - pol(b) || a - b);
+    const dropN = Math.max(1, Math.ceil(core.length / 2));
+    for (let i = 0; i < dropN; i++) dropped.add(core[i]);
+  }
+  tmpl.cd.dispose();
+  return { grid: null, props: totProps, ops: bp.ops };
+}
 function solveBigsV7(bigs, results, ctx) {
   const BIG_BUDGET = PROP_BUDGET - (ctx.smallReserve ?? K('smallReserve', 4000000));
   const stallConf = K('stallConf', 12000);
   const bands = K('bands', [3.4, 3.3]);
   const bigState = new Map();
+  // BP phase: belief propagation + core repair cracks most bigs cheaply;
+  // unsolved bigs fall through to the v5 portfolio below.
+  if (K('bpPhase', 1)) {
+    for (const { id, P } of bigs) {
+      const bpCap = Math.min(K('bpPropCap', 9000000), BIG_BUDGET - ctx.satProps - Math.min(K('bpReserve', 15000000), Math.floor(BIG_BUDGET * 0.25)));
+      if (bpCap < 1000000) break;
+      const bpRes = solveBigBP(P, bpCap);
+      ctx.satProps += bpRes.props;
+      ctx.bpOps = (ctx.bpOps || 0) + bpRes.ops;
+      if (bpRes.grid) {
+        bigState.set(id, {
+          pool: newPool(), cd: null, cellVar: null,
+          props: bpRes.props, confs: 0, trail: 0, decPerConf: 0, bite: 0, nVars: 0,
+          mtFrac: 1, solved: true, grid: bpRes.grid, log: [{ cfg: 'BP', props: bpRes.props, r: 'sat' }],
+          first: 'BP', ranked: ['BP'], score: 1e9, promising: true, mainEndConfs: 0, mainEndProps: bpRes.props, mainMtFrac: 1,
+        });
+        evictCNF(P);
+      }
+    }
+  }
   for (const { id, P } of bigs) {
+    if (bigState.has(id)) continue;
     const { cd, cellVar } = makeCDCLFor(P, CFG.A);
     let r = cd.search(1500, { ...CFG.A, probeBudget: 800000 });
     const dpc = cd.decisions / Math.max(1, cd.conflicts);
@@ -2119,6 +2876,12 @@ function solveSet(instances) {
   const fbBands = K('bands', [3.4, 3.3]);
   for (const { id, P } of smalls) {
     if (results.get(id).solved || satProps >= PROP_BUDGET) continue;
+    // BP attempt first: cracks hard mids cheaply when BP polarizes well
+    {
+      const bpRes = solveBigBP(P, Math.min(K('bpMidCap', 6000000), PROP_BUDGET - satProps));
+      satProps += bpRes.props;
+      if (bpRes.grid) { results.set(id, { solved: true, grid: bpRes.grid }); evictCNF(P); continue; }
+    }
     const pool = newPool();
     let first = 'N';
     {
